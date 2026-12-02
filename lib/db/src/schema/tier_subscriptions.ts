@@ -9,6 +9,7 @@ export const tierSubscriptionsTable = pgTable("tier_subscriptions", {
   address: text("address").notNull(),
   reference: text("reference").notNull().unique(),
   invoiceId: integer("invoice_id").unique(),
+  paymentTxHash: text("payment_tx_hash"),
   status: text("status").notNull().default("pending"),
   claimedAt: timestamp("claimed_at"),
   confirmedAt: timestamp("confirmed_at"),
