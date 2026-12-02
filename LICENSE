@@ -1,0 +1,52 @@
+COMMERCIAL SUBSCRIPTION LICENSE
+Bot Command Central / Crescent
+Copyright (c) 2026 Clinton-24. All rights reserved.
+
+1. Not open source
+   This software is proprietary. It is NOT licensed under MIT, Apache, GPL,
+   or any other open-source license.
+
+2. No free use of copies
+   You may not run, deploy, host, fork, redistribute, or sell a copy of this
+   repository or any substantial part of it unless you have an active paid
+   subscription from the copyright holder.
+
+3. How to subscribe
+   Payment is made using the SAME cryptocurrency addresses published in the
+   official Telegram bot (the same wallets used for Premium / VIP plans).
+
+   Steps:
+   a) Open the official bot on Telegram and start a chat.
+   b) Open Plans / Premium / VIP (or ask the owner for a repo-license quote).
+   c) Pay the required amount to the wallet address the bot shows for your
+      chosen coin (e.g. USDT-BEP20, USDT-TRC20, BNB, BTC, ETH).
+   d) Keep your transaction ID. Notify the owner in the bot so your
+      subscription can be confirmed.
+
+   Do not send funds to random addresses found online. Only use addresses
+   shown by the official bot or given directly by the owner.
+
+4. What a subscription covers
+   An active paid subscription (as confirmed by the owner) is required to:
+   - deploy or host this software
+   - use this codebase in production or for a public bot
+   - redistribute modified or unmodified copies
+
+   Subscription length and price are set by the owner (aligned with Premium
+   / VIP pricing unless a separate repo license is agreed in writing).
+
+5. What you may not do without a subscription
+   - Run a public or private bot built from this code
+   - Share the source with third parties
+   - Remove or alter this license notice
+   - Claim ownership of the software
+
+6. No warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+   The copyright holder is not liable for damages arising from use or
+   inability to use the software.
+
+7. Contact
+   Licensing and payment confirmation: through the official Telegram bot
+   only. Owner confirmation of payment is required before any use rights
+   begin.

@@ -7,59 +7,80 @@
 **Smart assistant · Shop · Alerts — right inside Telegram.**
 
 [![Open in Telegram](https://img.shields.io/badge/Open_in-Telegram-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/)
+[![License](https://img.shields.io/badge/License-Commercial-red?style=for-the-badge)](./LICENSE)
 
 ---
 
 </div>
 
-## What you get
+## What members get
 
-Talk to the bot on Telegram. Everything is designed for **you as a member** — not a developer dashboard.
+Use the bot on Telegram. Built for **customers**, not as a free toolkit to copy.
 
 |  |  |
 |--|--|
 | **AI** | Chat, answers, image generation, daily briefings |
-| **Shop** | Browse products, place orders, track what you bought |
-| **Access** | Free, Premium, or VIP — pick the plan that fits |
+| **Shop** | Browse products, place orders, track purchases |
+| **Access** | Free, Premium, or VIP — plans inside the bot |
 | **Alerts** | Forex calendar & session reminders in your DMs |
-| **Schedule** | Set meetings and reminders without leaving Telegram |
+| **Schedule** | Meetings and reminders without leaving Telegram |
 
 ---
 
-## Plans (member view)
+## Plans (inside the bot)
 
-| Plan |  | Best for |
-|------|--|----------|
-| **Free** | 🟢 | Getting started · limited catalog |
-| **Premium** | 💎 | Full access for 30 days |
-| **VIP** | 👑 | Priority access for 30 days |
+| Plan |  |  |
+|------|--|--|
+| **Free** | 🟢 | Getting started |
+| **Premium** | 💎 | Full access · 30 days |
+| **VIP** | 👑 | Priority access · 30 days |
 
-Upgrade and payments are handled **inside the bot**. No separate website required.
+Upgrade and payment happen **in Telegram**. The bot shows the official crypto addresses.
 
 ---
 
 ## How to join
 
-1. Open the bot on Telegram (ask the owner for the link or invite).  
+1. Open the official bot (link from the owner).  
 2. Tap **Start**.  
-3. Follow the on-screen buttons — shop, AI, plans, and alerts are all in the menu.
+3. Use the menu: shop, AI, plans, alerts.
 
-> Access may require an invite, referral, or a paid plan. The bot will tell you exactly what to do.
+Access may need an invite, referral, or paid plan — the bot will guide you.
+
+---
+
+## This repository is not free to run
+
+This codebase is **proprietary**. Viewing this GitHub page does **not** grant rights to deploy or resell the bot.
+
+| If you want to… | You must… |
+|-----------------|-----------|
+| **Use the live bot** as a customer | Open it on Telegram and follow Plans |
+| **Run your own copy** of this software | Buy an active paid subscription from the owner |
+
+### Pay the same way as Premium / VIP
+
+1. Open the **official bot** on Telegram.  
+2. Go to **Plans** (Premium / VIP) or ask the owner for a **repo license**.  
+3. Send payment to the **crypto address the bot displays** (same wallets as member upgrades — e.g. USDT, BNB, BTC, ETH as shown in-app).  
+4. Send the **transaction ID** to the owner in the bot and wait for confirmation.
+
+**Only trust wallet addresses shown by the official bot or the owner.**  
+Full terms: [LICENSE](./LICENSE).
 
 ---
 
 ## Support
 
-Need help with an order or your plan? Message the bot or the contact the owner shared with you.  
-Responses stay in Telegram — simple and private.
+Orders, plans, or access issues → message the bot or the contact the owner shared with you.
 
 ---
 
 <div align="center">
 
-**Use the bot. Don’t reverse-engineer it.**
+**Use the official bot. Don’t deploy a clone without a paid subscription.**
 
-Private product · Customer experience only  
+Commercial license · Customer experience first  
 © Crescent · 2026
 
 </div>
