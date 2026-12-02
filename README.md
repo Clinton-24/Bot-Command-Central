@@ -1,153 +1,65 @@
 <div align="center">
 
-# ⬡ Bot Command Central
+# ⬡ Crescent
 
-### The all-in-one Telegram command center
+### Your private Telegram experience
 
-**AI · Shop · Access tiers · Forex · Owner ops — one bot, one panel.**
+**Smart assistant · Shop · Alerts — right inside Telegram.**
 
-[![Telegram](https://img.shields.io/badge/Telegram-Bot-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://bot-command-central-1.onrender.com)
-[![Node](https://img.shields.io/badge/Node.js-24-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Drizzle-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)](https://orm.drizzle.team/)
-[![grammY](https://img.shields.io/badge/Bot-grammY-009688?style=for-the-badge)](https://grammy.dev/)
-
-**Live API** · [bot-command-central-1.onrender.com](https://bot-command-central-1.onrender.com)
+[![Open in Telegram](https://img.shields.io/badge/Open_in-Telegram-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/)
 
 ---
 
 </div>
 
-## Why this bot?
+## What you get
 
-Most Telegram bots do **one** thing. **Bot Command Central** is a full operations stack:
+Talk to the bot on Telegram. Everything is designed for **you as a member** — not a developer dashboard.
 
-| Module | What users get |
-|--------|----------------|
-| 🤖 **Crescent AI** | Chat, vision, `/imagine`, daily briefing, quota by tier |
-| 🛍️ **CardShop** | Catalog, orders, crypto / manual pay, Tor Links SKUs |
-| 💳 **Access tiers** | Free · Premium · VIP · invites & owner approve |
-| 📈 **Forex** | Forex Factory calendar + timed session alerts |
-| 📅 **Meetings & reminders** | Schedule, list, clear — private DMs |
-| 🛡️ **Owner Hex panel** | Access, products, orders, payments, kill switch |
-
-Built for **speed**, **tier gates**, and **owner control** — not a toy demo.
+|  |  |
+|--|--|
+| **AI** | Chat, answers, image generation, daily briefings |
+| **Shop** | Browse products, place orders, track what you bought |
+| **Access** | Free, Premium, or VIP — pick the plan that fits |
+| **Alerts** | Forex calendar & session reminders in your DMs |
+| **Schedule** | Set meetings and reminders without leaving Telegram |
 
 ---
 
-## Feature map
+## Plans (member view)
 
-```text
-┌─────────────────────────────────────────────────────────┐
-│                    BOT COMMAND CENTRAL                    │
-├─────────────┬─────────────┬─────────────┬───────────────┤
-│  Crescent   │   CardShop  │   Access    │  Owner Hex    │
-│  AI agent   │   catalog   │  Free/Prem  │  approve/pay  │
-│  /imagine   │   orders    │  VIP/codes  │  kill/unkill  │
-├─────────────┼─────────────┼─────────────┼───────────────┤
-│  Forex FF   │  Meetings   │  Reminders  │  Card tools   │
-│  digests    │  schedule   │  digests    │  BIN / gen    │
-└─────────────┴─────────────┴─────────────┴───────────────┘
-```
+| Plan |  | Best for |
+|------|--|----------|
+| **Free** | 🟢 | Getting started · limited catalog |
+| **Premium** | 💎 | Full access for 30 days |
+| **VIP** | 👑 | Priority access for 30 days |
 
-### Tier model
-
-| Tier | Badge | Highlights |
-|------|-------|------------|
-| **Free** | 🟢 | Entry access · capped catalog · referral path |
-| **Premium** | 💎 | Full catalog · higher limits · 30-day window |
-| **VIP** | 👑 | Priority tier · 30-day window |
-
-Owner **Confirm** / **Approve** flows activate access immediately (paid = 30 days). No raw SQL in chat — errors stay in logs.
+Upgrade and payments are handled **inside the bot**. No separate website required.
 
 ---
 
-## Stack
+## How to join
 
-<p align="center">
-  <img src="https://img.shields.io/badge/grammY-Telegram-009688?logo=telegram" alt="grammy" />
-  <img src="https://img.shields.io/badge/Express-5-000000?logo=express" alt="express" />
-  <img src="https://img.shields.io/badge/Drizzle-ORM-C5F74F" alt="drizzle" />
-  <img src="https://img.shields.io/badge/pnpm-workspaces-F69220?logo=pnpm" alt="pnpm" />
-  <img src="https://img.shields.io/badge/esbuild-bundle-FFCF00" alt="esbuild" />
-</p>
+1. Open the bot on Telegram (ask the owner for the link or invite).  
+2. Tap **Start**.  
+3. Follow the on-screen buttons — shop, AI, plans, and alerts are all in the menu.
 
-- **Runtime:** Node.js 24 · TypeScript 5.9 · pnpm workspaces  
-- **Bot:** [grammY](https://grammy.dev/) (webhook on Render)  
-- **API:** Express 5  
-- **DB:** PostgreSQL + Drizzle ORM (+ optional pgvector for AI memory)  
-- **AI:** YAML model router · Gemini / OpenRouter / multi-fallback image path  
-- **Payments:** Manual wallets + optional CryptoBot invoices  
+> Access may require an invite, referral, or a paid plan. The bot will tell you exactly what to do.
 
 ---
 
-## Quick start (dev)
+## Support
 
-```bash
-pnpm install
-# set DATABASE_URL, TELEGRAM_BOT_TOKEN, BOT_OWNER_ID
-pnpm --filter @workspace/api-server run dev
-```
-
-| Variable | Required | Purpose |
-|----------|----------|---------|
-| `TELEGRAM_BOT_TOKEN` | ✅ | @BotFather token |
-| `BOT_OWNER_ID` | ✅ | Owner Telegram user id(s) |
-| `DATABASE_URL` | ✅ | Postgres connection string |
-| `PREMIUM_MONTHLY_PRICE` | optional | Premium USD / 30 days |
-| `CRYPTOBOT_API_TOKEN` | optional | CryptoBot invoices |
-| `OPENAI_API_KEY` / `OPENROUTER_API_KEY` / Gemini keys | optional | Crescent AI |
-
-```bash
-pnpm run typecheck
-pnpm --filter @workspace/api-server run build
-```
-
-Deploy target: **Render** (or any Node host) — build `pnpm install && pnpm --filter @workspace/api-server run build`, start `node --enable-source-maps ./artifacts/api-server/dist/index.mjs`.
-
----
-
-## Repo layout
-
-```text
-artifacts/api-server/     → Express + bot (handlers, migrate, AI)
-lib/db/                   → Drizzle schema & client
-config/models.yaml        → AI task routing
-scripts/                  → ops helpers
-```
-
-Handlers live one-feature-per-file under `artifacts/api-server/src/bot/handlers/` (access, cardshop, hexagon, forex, …).
-
----
-
-## Owner power tools
-
-- `/hex` — Hex control panel  
-- Access approve / deny / invite codes  
-- Subscription **Confirm** / **Reject** (no SQL leakage in Telegram)  
-- Soft / hard **kill** switch  
-- Broadcast, stats, payments, product stock  
-
----
-
-## Status
-
-| Check | |
-|-------|--|
-| 🟢 Webhook + health | `GET /` · `/health` |
-| 🟢 Access module | Full handlers on `main` |
-| 🟢 Tier confirm | 30-day paid expiry · safe errors |
-| 🟡 DB quota | Host plan must allow migrations |
+Need help with an order or your plan? Message the bot or the contact the owner shared with you.  
+Responses stay in Telegram — simple and private.
 
 ---
 
 <div align="center">
 
-**Built for operators who want one Telegram surface for shop, AI, and control.**
+**Use the bot. Don’t reverse-engineer it.**
 
-⭐ Star the repo if this layout helps your next bot  
-🔗 [Open repository](https://github.com/Clinton-24/Bot-Command-Central)
-
-`Clinton-24` · Bot Command Central · 2026
+Private product · Customer experience only  
+© Crescent · 2026
 
 </div>
