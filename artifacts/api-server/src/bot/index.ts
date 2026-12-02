@@ -19,6 +19,7 @@ import { registerEmailHandlers, registerEmailCallbacks } from "./handlers/email"
 import { registerHexHandlers, registerHexCallbacks } from "./handlers/hex";
 import { registerAccessHandlers } from "./handlers/access";
 import { registerSubscriptionHandlers } from "./handlers/subscription";
+import { startPaymentAutoConfirm } from "./handlers/payment-auto";
 import { registerAIAgentHandlers } from "./handlers/ai_agents";
 import { registerCardShopHandlers, registerCardShopCallbacks } from "./handlers/cardshop";
 import { registerDbLogsHandlers, registerDbLogsCallbacks } from "./handlers/dblogs";
@@ -35,53 +36,22 @@ export type MyBot = Bot<BotContext>;
 
 let botInstance: MyBot | null = null;
 
-/** Prevent Telegram button spinner hang if a handler forgets answerCallbackQuery */
-function autoAnswerCallbacks() {
-  return async (ctx: BotContext, next: () => Promise<void>) => {
-    if (!ctx.callbackQuery) return next();
-
-    let answered = false;
-    const original = ctx.answerCallbackQuery.bind(ctx);
-    ctx.answerCallbackQuery = async (params?: Parameters<typeof original>[0]) => {
-      answered = true;
-      return original(params as any);
-    };
-
-    const timer = setTimeout(() => {
-      if (!answered) {
-        original().catch(() => {});
-        answered = true;
-      }
-    }, 2500);
-
-    try {
-      await next();
-    } finally {
-      clearTimeout(timer);
-      if (!answered) {
-        await original().catch(() => {});
-      }
-    }
-  };
-}
-
 export function createBot(): MyBot {
-  const token = process.env["TELEGRAM_BOT_TOKEN"];
-  if (!token) throw new Error("TELEGRAM_BOT_TOKEN is not set");
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) throw new Error("TELEGRAM_BOT_TOKEN is required");
 
   const bot = new Bot<BotContext>(token);
+  botInstance = bot;
 
   bot.use(
     session({
       initial: (): SessionData => ({}),
-      storage: createPgSessionStorage<SessionData>(),
-      getSessionKey: (ctx) => ctx.from?.id?.toString(),
+      storage: createPgSessionStorage(),
     }),
   );
 
-  bot.use(killSwitchMiddleware());
-  bot.use(autoAnswerCallbacks());
-  bot.use(activityAlertMiddleware(bot));
+  bot.use(killSwitchMiddleware);
+  bot.use(activityAlertMiddleware);
   registerKillHandlers(bot);
   registerActivityCommands(bot);
 
@@ -142,6 +112,7 @@ export function createBot(): MyBot {
   registerReminderHandlers(bot);
   registerForexNewsHandlers(bot);
   registerSubscriptionHandlers(bot);
+  startPaymentAutoConfirm(bot);
   registerAIAgentHandlers(bot);
   registerOwnerHandlers(bot);
   registerDbLogsHandlers(bot);
