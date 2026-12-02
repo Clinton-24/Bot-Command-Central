@@ -1,17 +1,19 @@
 /**
  * SUBSCRIPTION & TIER SYSTEM
  * Free — AI 10/day · Premium — 25/day · VIP — 15/day
- * Owner — unlimited
+ * Automated pay: CryptoBot webhook/poll + on-chain USDT/BNB verify
  */
 
 import { InlineKeyboard } from "grammy";
 import { eq } from "drizzle-orm";
-import { db, accessTable, paymentSettingsTable } from "@workspace/db";
+import { db, accessTable, paymentSettingsTable, tierSubscriptionsTable } from "@workspace/db";
 import type { MyBot } from "../index";
 import type { BotContext } from "../context";
 import { isOwner } from "../helpers";
 import { TIER_EMOJI, TIER_LABEL, getAccess } from "./access";
 import { logger } from "../../lib/logger";
+import { createCryptoBotInvoice, CRYPTOBOT_ASSETS, type CryptoBotAsset } from "./cryptobot";
+import { tryAutoConfirmSubscription } from "./payment-auto";
 
 export const TIER_PRICES: Record<string, { monthly: number; label: string }> = {
   free: { monthly: 0, label: "Free" },
@@ -99,19 +101,11 @@ async function getPaymentAddresses(): Promise<{
 }
 
 function subscriptionKeyboard(currentTier: string, asOwner: boolean): InlineKeyboard {
-  if (asOwner) {
-    return new InlineKeyboard().text("🏠 Main Menu", "menu:main");
-  }
+  if (asOwner) return new InlineKeyboard().text("🏠 Main Menu", "menu:main");
   const kb = new InlineKeyboard();
-  if (currentTier !== "premium") {
-    kb.text("💎 Upgrade to Premium — $20/mo", "sub:buy:premium").row();
-  }
-  if (currentTier !== "vip") {
-    kb.text("👑 Upgrade to VIP — $10/mo", "sub:buy:vip").row();
-  }
-  if (currentTier === "free") {
-    kb.text("🟢 Stay Free (Limited)", "sub:stay_free").row();
-  }
+  if (currentTier !== "premium") kb.text("💎 Upgrade to Premium — $20/mo", "sub:buy:premium").row();
+  if (currentTier !== "vip") kb.text("👑 Upgrade to VIP — $10/mo", "sub:buy:vip").row();
+  if (currentTier === "free") kb.text("🟢 Stay Free (Limited)", "sub:stay_free").row();
   kb.text("🏠 Main Menu", "menu:main");
   return kb;
 }
@@ -119,30 +113,21 @@ function subscriptionKeyboard(currentTier: string, asOwner: boolean): InlineKeyb
 export function registerSubscriptionHandlers(bot: MyBot): void {
   bot.command("plans", async (ctx) => {
     if (!ctx.from) return;
-    if (isOwner(ctx.from.id)) {
-      await showSubscriptionPanel(ctx, "owner", true);
-      return;
-    }
+    if (isOwner(ctx.from.id)) return void (await showSubscriptionPanel(ctx, "owner", true));
     const rec = await getAccess(ctx.from.id).catch(() => null);
     await showSubscriptionPanel(ctx, rec?.tier ?? "free", false);
   });
 
   bot.command("subscribe", async (ctx) => {
     if (!ctx.from) return;
-    if (isOwner(ctx.from.id)) {
-      await showSubscriptionPanel(ctx, "owner", true);
-      return;
-    }
+    if (isOwner(ctx.from.id)) return void (await showSubscriptionPanel(ctx, "owner", true));
     const rec = await getAccess(ctx.from.id).catch(() => null);
     await showSubscriptionPanel(ctx, rec?.tier ?? "free", false);
   });
 
   bot.callbackQuery("sub:panel", async (ctx) => {
     await ctx.answerCallbackQuery();
-    if (isOwner(ctx.from!.id)) {
-      await showSubscriptionPanel(ctx, "owner", true);
-      return;
-    }
+    if (isOwner(ctx.from!.id)) return void (await showSubscriptionPanel(ctx, "owner", true));
     const rec = await getAccess(ctx.from!.id).catch(() => null);
     await showSubscriptionPanel(ctx, rec?.tier ?? "free", false);
   });
@@ -159,80 +144,229 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
     const price = TIER_PRICES[targetTier]?.monthly ?? 10;
     const aiLimit = targetTier === "premium" ? PREMIUM_AI_LIMIT : VIP_AI_LIMIT;
     const addrs = await getPaymentAddresses();
+    const hasCryptoBot = !!process.env.CRYPTOBOT_API_TOKEN;
 
-    let payText =
+    const kb = new InlineKeyboard();
+    if (hasCryptoBot) {
+      for (const asset of CRYPTOBOT_ASSETS.slice(0, 6)) {
+        kb.text(`⚡ ${asset} auto`, `sub:cb:${targetTier}:${asset}`).row();
+      }
+    }
+    if (addrs?.bnb) {
+      kb.text("💳 USDT-BEP20 (auto-check)", `sub:manual:${targetTier}:USDT-BEP20`).row();
+      kb.text("💳 BNB (auto-check)", `sub:manual:${targetTier}:BNB`).row();
+    }
+    if (addrs?.trc20) {
+      kb.text("💳 USDT-TRC20 (auto-check)", `sub:manual:${targetTier}:USDT-TRC20`).row();
+    }
+    if (!hasCryptoBot && !addrs?.bnb && !addrs?.trc20) {
+      kb.text("⚠️ Owner must set wallets / CryptoBot", "sub:panel").row();
+    }
+    kb.text("🔙 Back", "sub:panel").text("🏠 Menu", "menu:main");
+
+    const text =
       `${emoji} *Upgrade to ${label}*\n━━━━━━━━━━━━━━━━━━\n\n` +
       `💵 *Price:* $${price} / 30 days\n` +
       `🤖 *Crescent AI:* ${aiLimit} queries/day\n\n` +
-      `*How to pay*\n` +
-      `1. Send exactly *$${price}* in crypto to one address below\n` +
-      `2. Tap *I've Paid*\n` +
-      `3. Owner confirms → your ${label} tier activates for 30 days\n\n`;
-
-    if (addrs && (addrs.bnb || addrs.trc20 || addrs.btc || addrs.eth)) {
-      payText += `*Official wallets (same as shop)*\n\n`;
-      if (addrs.bnb) payText += `💎 *BNB / USDT-BEP20*\n\`${addrs.bnb}\`\n\n`;
-      if (addrs.trc20) payText += `💎 *USDT-TRC20*\n\`${addrs.trc20}\`\n\n`;
-      if (addrs.btc) payText += `₿ *BTC*\n\`${addrs.btc}\`\n\n`;
-      if (addrs.eth) payText += `Ξ *ETH*\n\`${addrs.eth}\`\n\n`;
-      payText += `_Only use these addresses. After sending, tap I've Paid._`;
-    } else {
-      payText +=
-        `⚠️ Payment wallets are not set yet.\n` +
-        `Owner must add addresses in *Hex → Payments*.\n` +
-        `You can still tap I've Paid after paying if the owner gave you an address in chat.`;
-    }
+      `*Pay options*\n` +
+      (hasCryptoBot ? `⚡ *CryptoBot* — pay in Telegram → *auto-activates*\n` : "") +
+      `💳 *On-chain* — send to official wallet → bot *auto-checks* the chain\n\n` +
+      `_Owner confirm remains as backup._`;
 
     try {
-      await ctx.editMessageText(payText, {
-        parse_mode: "Markdown",
-        reply_markup: new InlineKeyboard()
-          .text("✅ I've Paid — notify owner", `sub:paid:${targetTier}`)
-          .row()
-          .text("🔙 Back to plans", "sub:panel")
-          .text("🏠 Menu", "menu:main"),
-      });
+      await ctx.editMessageText(text, { parse_mode: "Markdown", reply_markup: kb });
     } catch {
-      await ctx.reply(payText, {
-        parse_mode: "Markdown",
-        reply_markup: new InlineKeyboard()
-          .text("✅ I've Paid — notify owner", `sub:paid:${targetTier}`)
-          .row()
-          .text("🔙 Back to plans", "sub:panel"),
-      });
+      await ctx.reply(text, { parse_mode: "Markdown", reply_markup: kb });
     }
   });
 
-  bot.callbackQuery(/^sub:paid:(premium|vip)$/, async (ctx) => {
-    await ctx.answerCallbackQuery("Notifying owner…");
+  bot.callbackQuery(/^sub:cb:(premium|vip):(.+)$/, async (ctx) => {
+    await ctx.answerCallbackQuery("Creating invoice…");
     if (isOwner(ctx.from!.id)) return;
-    const targetTier = ctx.match![1] as "premium" | "vip";
+    const tier = ctx.match![1] as "premium" | "vip";
+    const asset = ctx.match![2]! as CryptoBotAsset;
+    const price = TIER_PRICES[tier]?.monthly ?? 10;
     const userId = ctx.from!.id;
-    const emoji = TIER_EMOJI[targetTier] ?? "";
-    const label = TIER_LABEL[targetTier] ?? targetTier;
+    try {
+      const [row] = await db
+        .insert(tierSubscriptionsTable)
+        .values({
+          userId,
+          tier,
+          amount: price.toFixed(2),
+          coin: "CRYPTOBOT",
+          address: "cryptobot",
+          reference: `SUB-CB-${userId}-${Date.now()}`,
+          status: "pending",
+        })
+        .returning();
+      if (!row) throw new Error("insert failed");
+      const invoice = await createCryptoBotInvoice({
+        asset,
+        amount: price,
+        subscriptionId: row.id,
+        productName: `${TIER_LABEL[tier] ?? tier} 30 days`,
+        userId,
+      });
+      await db
+        .update(tierSubscriptionsTable)
+        .set({ invoiceId: invoice.invoice_id, reference: `SUB-${row.id}` })
+        .where(eq(tierSubscriptionsTable.id, row.id));
+      const payUrl = invoice.bot_invoice_url || invoice.pay_url;
+      await ctx.editMessageText(
+        `⚡ *CryptoBot — auto verify*\n━━━━━━━━━━━━━━━━━━\n\n` +
+          `${TIER_LABEL[tier]} — $${price}\nAsset: *${asset}*\n\n` +
+          `Pay below. Access activates *automatically* when paid.\n` +
+          `Or tap *Check payment* after paying.`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: new InlineKeyboard()
+            .url("Pay now", payUrl)
+            .row()
+            .text("✅ Check payment", `sub:check:${row.id}`)
+            .row()
+            .text("🔙 Plans", "sub:panel"),
+        },
+      );
+    } catch (err) {
+      logger.error({ err }, "sub CryptoBot invoice failed");
+      await ctx
+        .editMessageText("❌ Could not create CryptoBot invoice. Try on-chain or contact owner.", {
+          reply_markup: new InlineKeyboard().text("🔙 Plans", "sub:panel"),
+        })
+        .catch(() => {});
+    }
+  });
+
+  bot.callbackQuery(/^sub:manual:(premium|vip):(.+)$/, async (ctx) => {
+    await ctx.answerCallbackQuery();
+    if (isOwner(ctx.from!.id)) return;
+    const tier = ctx.match![1] as "premium" | "vip";
+    const coin = ctx.match![2]!;
+    const price = TIER_PRICES[tier]?.monthly ?? 10;
+    const addrs = await getPaymentAddresses();
+    let address = "";
+    if (coin === "USDT-BEP20" || coin === "BNB") address = addrs?.bnb ?? "";
+    else if (coin === "USDT-TRC20") address = addrs?.trc20 ?? "";
+    if (!address) {
+      await ctx.editMessageText("⚠️ Wallet not configured for this coin.", {
+        reply_markup: new InlineKeyboard().text("🔙", `sub:buy:${tier}`),
+      });
+      return;
+    }
+    const userId = ctx.from!.id;
+    const [row] = await db
+      .insert(tierSubscriptionsTable)
+      .values({
+        userId,
+        tier,
+        amount: price.toFixed(2),
+        coin,
+        address,
+        reference: `SUB-M-${userId}-${Date.now()}`,
+        status: "pending",
+      })
+      .returning();
+    if (!row) {
+      await ctx.reply("Could not create payment. Try again.");
+      return;
+    }
+    const ref = `SUB-${row.id}`;
+    const uniqueAmount = (price + ((row.id % 90) + 10) / 100).toFixed(2);
+    await db
+      .update(tierSubscriptionsTable)
+      .set({ reference: ref, amount: uniqueAmount })
+      .where(eq(tierSubscriptionsTable.id, row.id));
+
+    const text =
+      `💳 *On-chain payment (auto-check)*\n━━━━━━━━━━━━━━━━━━\n\n` +
+      `Tier: *${TIER_LABEL[tier]}*\n` +
+      `Send *${uniqueAmount} USD* worth of *${coin}* to:\n\`${address}\`\n\n` +
+      `Ref: \`${ref}\`\n\n` +
+      `For USDT, send *${uniqueAmount} USDT*.\n` +
+      `Bot checks the chain every ~45s and activates automatically.\n` +
+      `You can also tap *I've paid — verify now*.`;
+
+    await ctx.editMessageText(text, {
+      parse_mode: "Markdown",
+      reply_markup: new InlineKeyboard()
+        .text("✅ I've paid — verify now", `sub:check:${row.id}`)
+        .row()
+        .text("🔙 Plans", "sub:panel"),
+    });
+  });
+
+  bot.callbackQuery(/^sub:check:(\d+)$/, async (ctx) => {
+    const subscriptionId = Number(ctx.match![1]);
+    await ctx.answerCallbackQuery("Checking payment…");
+    const [sub] = await db.select().from(tierSubscriptionsTable).where(eq(tierSubscriptionsTable.id, subscriptionId));
+    if (!sub || Number(sub.userId) !== ctx.from!.id) {
+      await ctx.answerCallbackQuery("Not found");
+      return;
+    }
+    if (sub.status === "confirmed") {
+      await ctx.editMessageText("✅ Already active.", {
+        reply_markup: new InlineKeyboard().text("🏠 Menu", "menu:main"),
+      });
+      return;
+    }
+    if (sub.status === "pending") {
+      await db
+        .update(tierSubscriptionsTable)
+        .set({ status: "claimed", claimedAt: new Date() })
+        .where(eq(tierSubscriptionsTable.id, subscriptionId));
+    }
+
+    const ok = await tryAutoConfirmSubscription(bot, {
+      id: sub.id,
+      userId: Number(sub.userId),
+      tier: sub.tier,
+      amount: sub.amount,
+      coin: sub.coin,
+      address: sub.address,
+      invoiceId: sub.invoiceId ?? null,
+      status: "claimed",
+      createdAt: sub.createdAt ?? null,
+      claimedAt: new Date(),
+      paymentTxHash: (sub as { paymentTxHash?: string | null }).paymentTxHash ?? null,
+    });
+
+    if (ok) {
+      await ctx.editMessageText(
+        `✅ *Payment verified!*\n\n${TIER_LABEL[sub.tier] ?? sub.tier} is active for 30 days.`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: new InlineKeyboard().text("🏠 Main Menu", "menu:main"),
+        },
+      );
+      return;
+    }
+
     const ownerId = parseInt(process.env.BOT_OWNER_ID ?? "0");
-
-    await ctx.editMessageText(
-      `⏳ Payment claim sent.\n\nOwner will confirm ${label} access shortly.`,
-      { reply_markup: new InlineKeyboard().text("🏠 Menu", "menu:main") },
-    );
-
     if (ownerId) {
       await bot.api
         .sendMessage(
           ownerId,
-          `💳 SUBSCRIPTION CLAIM\n━━━━━━━━━━━━━━━━━━\n\n` +
-            `User: ${ctx.from!.first_name ?? "?"} (${userId})\n` +
-            `Tier: ${emoji} ${label}\n\nConfirm after verifying payment:`,
+          `💳 SUBSCRIPTION PENDING AUTO-CHECK\nUser: ${ctx.from!.first_name ?? "?"} (${ctx.from!.id})\nTier: ${sub.tier}\n${sub.amount} ${sub.coin}\n${sub.address}\n${sub.reference}\nAuto-verify did not match yet — confirm manually if paid:`,
           {
             reply_markup: new InlineKeyboard()
-              .text(`${emoji} Confirm Upgrade`, `sub:confirm:${userId}:${targetTier}`)
+              .text("✅ Confirm", `sub:confirm:${ctx.from!.id}:${sub.tier}`)
               .row()
-              .text("🚫 Reject", `sub:reject:${userId}`),
+              .text("🚫 Reject", `sub:reject:${ctx.from!.id}`),
           },
         )
-        .catch((err) => logger.error({ err }, "sub paid notify failed"));
+        .catch(() => {});
     }
+    await ctx.editMessageText(
+      `⏳ *Not confirmed yet*\n\nNo matching on-chain / CryptoBot payment found.\n• Wait 1–2 min and tap *Verify again*\n• Automatic check runs every ~45s\n• Owner was notified as backup`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: new InlineKeyboard()
+          .text("🔄 Verify again", `sub:check:${subscriptionId}`)
+          .row()
+          .text("🏠 Menu", "menu:main"),
+      },
+    );
   });
 
   bot.callbackQuery(/^sub:confirm:(\d+):(premium|vip)$/, async (ctx) => {
@@ -245,7 +379,6 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
     const emoji = TIER_EMOJI[tier] ?? "";
     const label = TIER_LABEL[tier] ?? tier;
     const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-
     try {
       await db
         .insert(accessTable)
@@ -269,21 +402,18 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
             expiresAt,
           },
         });
-
       await ctx.answerCallbackQuery("Upgraded");
       await ctx.editMessageText(`✅ User ${userId} → ${emoji} ${label}`);
-
       await bot.api
         .sendMessage(
           userId,
-          `✅ ${emoji} ${label} is now active!\nValid until: ${expiresAt.toDateString()}\n\nTap below to open the panel:`,
+          `✅ ${emoji} ${label} is now active!\nValid until: ${expiresAt.toDateString()}`,
           { reply_markup: new InlineKeyboard().text("⚡ Open Bot Panel", "menu:main") },
         )
         .catch(() => {});
     } catch (err) {
       logger.error({ err, userId, tier }, "sub:confirm failed");
       await ctx.answerCallbackQuery("Error");
-      await ctx.reply("Could not activate tier. Try again.").catch(() => {});
     }
   });
 
@@ -296,32 +426,17 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
     await ctx.answerCallbackQuery("Rejected");
     await ctx.editMessageText("🚫 Payment rejected.").catch(() => {});
     await bot.api
-      .sendMessage(
-        userId,
-        "🚫 Your payment could not be verified.\n\nPlease contact the owner or try again.",
-        { reply_markup: new InlineKeyboard().text("💳 Try Again", "sub:panel") },
-      )
+      .sendMessage(userId, "🚫 Payment could not be verified. Try again or contact owner.", {
+        reply_markup: new InlineKeyboard().text("💳 Try Again", "sub:panel"),
+      })
       .catch(() => {});
   });
 
   bot.callbackQuery("sub:stay_free", async (ctx) => {
     await ctx.answerCallbackQuery();
-    if (isOwner(ctx.from!.id)) {
-      await showSubscriptionPanel(ctx, "owner", true);
-      return;
-    }
+    if (isOwner(ctx.from!.id)) return void (await showSubscriptionPanel(ctx, "owner", true));
     await ctx.editMessageText(
-      [
-        "🟢 FREE TIER",
-        "━━━━━━━━━━━━━━━━━━",
-        "",
-        "You're staying on Free.",
-        "",
-        "Free includes:",
-        ...TIER_FEATURES.free,
-        "",
-        "Upgrade anytime for full access.",
-      ].join("\n"),
+      ["🟢 FREE TIER", "━━━━━━━━━━━━━━━━━━", "", "You're on Free.", "", ...TIER_FEATURES.free].join("\n"),
       {
         reply_markup: new InlineKeyboard()
           .text("💎 Upgrade", "sub:panel")
@@ -341,29 +456,17 @@ export async function showSubscriptionPanel(
       "👑 OWNER",
       "━━━━━━━━━━━━━━━━━━",
       "",
-      "You are the bot owner.",
-      "Tier: Unlimited (not Free / Premium / VIP)",
-      "",
-      "• Crescent AI — unlimited",
-      "• Card Tools — unlimited",
-      "• Full shop + Hex panel",
-      "• No upgrade required",
+      "Unlimited access — no upgrade needed.",
     ].join("\n");
     const kb = subscriptionKeyboard("owner", true);
     if (ctx.callbackQuery) {
-      await ctx.editMessageText(text, { reply_markup: kb }).catch(() =>
-        ctx.reply(text, { reply_markup: kb }),
-      );
-    } else {
-      await ctx.reply(text, { reply_markup: kb });
-    }
+      await ctx.editMessageText(text, { reply_markup: kb }).catch(() => ctx.reply(text, { reply_markup: kb }));
+    } else await ctx.reply(text, { reply_markup: kb });
     return;
   }
-
   const emoji = TIER_EMOJI[currentTier] ?? "🟢";
   const label = TIER_LABEL[currentTier] ?? currentTier;
   const features = TIER_FEATURES[currentTier] ?? [];
-
   const text = [
     "💳 SUBSCRIPTION",
     "━━━━━━━━━━━━━━━━━━",
@@ -373,18 +476,11 @@ export async function showSubscriptionPanel(
     "Your features:",
     ...features,
     "",
-    "━━━━━━━━━━━━━━━━━━",
     "💎 Premium — $20/mo · 25 AI/day",
     "👑 VIP — $10/mo · 15 AI/day",
   ].join("\n");
-
   const kb = subscriptionKeyboard(currentTier, false);
-
   if (ctx.callbackQuery) {
-    await ctx.editMessageText(text, { reply_markup: kb }).catch(() =>
-      ctx.reply(text, { reply_markup: kb }),
-    );
-  } else {
-    await ctx.reply(text, { reply_markup: kb });
-  }
+    await ctx.editMessageText(text, { reply_markup: kb }).catch(() => ctx.reply(text, { reply_markup: kb }));
+  } else await ctx.reply(text, { reply_markup: kb });
 }
