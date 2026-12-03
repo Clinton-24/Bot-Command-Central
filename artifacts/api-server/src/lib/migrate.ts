@@ -90,6 +90,14 @@ export async function runMigrations(): Promise<void> {
       );
     `);
 
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS bot_kv (
+        key TEXT PRIMARY KEY,
+        value TEXT,
+        updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+    `);
+
     logger.info("Startup migrations completed");
   } catch (err) {
     logger.error({ err }, "Startup migrations failed");
