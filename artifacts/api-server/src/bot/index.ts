@@ -36,6 +36,36 @@ export type MyBot = Bot<BotContext>;
 
 let botInstance: MyBot | null = null;
 
+/** Prevent Telegram button spinner hang if a handler forgets answerCallbackQuery */
+function autoAnswerCallbacks() {
+  return async (ctx: BotContext, next: () => Promise<void>) => {
+    if (!ctx.callbackQuery) return next();
+
+    let answered = false;
+    const original = ctx.answerCallbackQuery.bind(ctx);
+    ctx.answerCallbackQuery = async (params?: Parameters<typeof original>[0]) => {
+      answered = true;
+      return original(params as any);
+    };
+
+    const timer = setTimeout(() => {
+      if (!answered) {
+        original().catch(() => {});
+        answered = true;
+      }
+    }, 2500);
+
+    try {
+      await next();
+    } finally {
+      clearTimeout(timer);
+      if (!answered) {
+        await original().catch(() => {});
+      }
+    }
+  };
+}
+
 export function createBot(): MyBot {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) throw new Error("TELEGRAM_BOT_TOKEN is required");
@@ -47,11 +77,14 @@ export function createBot(): MyBot {
     session({
       initial: (): SessionData => ({}),
       storage: createPgSessionStorage(),
+      getSessionKey: (ctx) => ctx.from?.id?.toString(),
     }),
   );
 
-  bot.use(killSwitchMiddleware);
-  bot.use(activityAlertMiddleware);
+  // MUST call factories — passing the function itself blocks the middleware chain
+  bot.use(killSwitchMiddleware());
+  bot.use(autoAnswerCallbacks());
+  bot.use(activityAlertMiddleware(bot));
   registerKillHandlers(bot);
   registerActivityCommands(bot);
 
