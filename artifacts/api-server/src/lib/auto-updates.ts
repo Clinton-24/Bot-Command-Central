@@ -1,6 +1,6 @@
 /**
  * Auto-summarize recent GitHub commits after deploy and notify users.
- * Stores last announced SHA in payment_settings (key: auto_updates_last_sha).
+ * Stores last announced SHA in bot_kv (not payment_settings — that table holds wallets).
  */
 import { pool } from "@workspace/db";
 import { logger } from "./logger";
@@ -16,9 +16,20 @@ function repoSlug(): string {
   );
 }
 
+async function ensureBotKv(): Promise<void> {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS bot_kv (
+      key TEXT PRIMARY KEY,
+      value TEXT,
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+  `);
+}
+
 async function getSetting(key: string): Promise<string | null> {
   try {
-    const r = await pool.query(`SELECT value FROM payment_settings WHERE key = $1 LIMIT 1`, [key]);
+    await ensureBotKv();
+    const r = await pool.query(`SELECT value FROM bot_kv WHERE key = $1 LIMIT 1`, [key]);
     return (r.rows[0]?.value as string | undefined) ?? null;
   } catch {
     return null;
@@ -26,8 +37,9 @@ async function getSetting(key: string): Promise<string | null> {
 }
 
 async function setSetting(key: string, value: string): Promise<void> {
+  await ensureBotKv();
   await pool.query(
-    `INSERT INTO payment_settings (key, value, updated_at)
+    `INSERT INTO bot_kv (key, value, updated_at)
      VALUES ($1, $2, NOW())
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
     [key, value],
@@ -112,13 +124,17 @@ async function collectUserIds(): Promise<number[]> {
   try {
     const u = await pool.query(`SELECT id FROM users`);
     for (const row of u.rows) ids.add(Number(row.id));
-  } catch { /* optional */ }
+  } catch {
+    /* optional */
+  }
   try {
     const a = await pool.query(
       `SELECT user_id FROM access WHERE tier IS DISTINCT FROM 'blocked'`,
     );
     for (const row of a.rows) ids.add(Number(row.user_id));
-  } catch { /* optional */ }
+  } catch {
+    /* optional */
+  }
   return [...ids];
 }
 
@@ -164,10 +180,14 @@ export async function runAutoUpdateAnnounce(bot: MyBot): Promise<void> {
 
     const { title, body, headSha } = summarizeCommits(fresh);
 
-    await pool.query(
-      `INSERT INTO bot_announcements (title, body, created_by) VALUES ($1, $2, $3)`,
-      [title.slice(0, 120), body.slice(0, 3500), 0],
-    );
+    try {
+      await pool.query(
+        `INSERT INTO bot_announcements (title, body, created_by) VALUES ($1, $2, $3)`,
+        [title.slice(0, 120), body.slice(0, 3500), 0],
+      );
+    } catch {
+      /* announcements table optional */
+    }
 
     const plain =
       `🆕 CRESCENT UPDATE\n━━━━━━━━━━━━━━━━━━\n\n` +
