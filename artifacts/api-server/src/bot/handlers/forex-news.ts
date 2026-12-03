@@ -1,12 +1,15 @@
 /**
  * Forex News — calendar + 10-min pre-alerts.
- * Forex Factory primary may 429 on Render; falls back to showmytrades / pipatlas.
+ * Interactive tools (calendar / filters): Premium+ only.
+ * Push news updates (10 min before): all approved users (Free/Premium/VIP).
  */
 import { InlineKeyboard } from "grammy";
+import { pool } from "@workspace/db";
 import type { MyBot } from "../index";
 import type { BotContext } from "../context";
 import { logger } from "../../lib/logger";
 import { isOwner } from "../helpers";
+import { getAccess } from "./access";
 
 type Impact = "high" | "medium" | "low" | "holiday";
 
@@ -25,9 +28,7 @@ const cache = new Map<string, { at: number; events: CalendarEvent[] }>();
 const preAlertTimers = new Map<string, NodeJS.Timeout>();
 
 function nairobiNow(): Date {
-  return new Date(
-    new Date().toLocaleString("en-US", { timeZone: "Africa/Nairobi" }),
-  );
+  return new Date(new Date().toLocaleString("en-US", { timeZone: "Africa/Nairobi" }));
 }
 
 function mapImpact(raw?: string): Impact {
@@ -36,6 +37,132 @@ function mapImpact(raw?: string): Impact {
   if (s.includes("medium") || s === "orange") return "medium";
   if (s.includes("holiday")) return "holiday";
   return "low";
+}
+
+/** Premium or VIP (or owner) required for interactive forex tools. */
+async function isPremiumForexUser(userId: number): Promise<boolean> {
+  if (isOwner(userId)) return true;
+  try {
+    const rec = await getAccess(userId);
+    if (!rec?.isApproved || rec.tier === "blocked") return false;
+    return rec.tier === "premium" || rec.tier === "vip";
+  } catch {
+    return false;
+  }
+}
+
+async function requirePremiumForex(ctx: BotContext): Promise<boolean> {
+  const uid = ctx.from?.id;
+  if (!uid) return false;
+  if (await isPremiumForexUser(uid)) return true;
+  const kb = new InlineKeyboard()
+    .text("💳 Upgrade to Premium", "sub:panel")
+    .row()
+    .text("🏠 Menu", "menu:main");
+  const text =
+    `🔒 *Premium feature*\n━━━━━━━━━━━━━━━━━━\n\n` +
+    `Full Forex tools (calendar, filters, deep views) need *Premium* or *VIP*.\n\n` +
+    `You still receive *news update alerts* 10 minutes before major releases — those stay open to Free users.`;
+  if (ctx.callbackQuery) {
+    await ctx.answerCallbackQuery({ text: "Premium required", show_alert: true }).catch(() => {});
+    await ctx.editMessageText(text, { parse_mode: "Markdown", reply_markup: kb }).catch(() =>
+      ctx.reply(text, { parse_mode: "Markdown", reply_markup: kb }),
+    );
+  } else {
+    await ctx.reply(text, { parse_mode: "Markdown", reply_markup: kb });
+  }
+  return false;
+}
+
+/**
+ * Explain how a release typically moves FX and why the impact level is high/medium.
+ * Educational — not trading advice.
+ */
+function explainMarketImpact(e: CalendarEvent): string {
+  const title = (e.title || "").toLowerCase();
+  const country = (e.country || "").toUpperCase();
+  const impact = e.impact;
+
+  const pairsHint = (() => {
+    if (["USD", "United States", "US"].some((x) => country.includes(x) || title.includes("fed") || title.includes("fomc")))
+      return "USD pairs (EURUSD, GBPUSD, USDJPY, XAUUSD)";
+    if (["EUR", "EU", "EMU", "Germany"].some((x) => country.includes(x))) return "EUR pairs (EURUSD, EURGBP)";
+    if (["GBP", "UK", "United Kingdom"].some((x) => country.includes(x))) return "GBP pairs (GBPUSD, EURGBP)";
+    if (["JPY", "Japan"].some((x) => country.includes(x))) return "JPY pairs (USDJPY, EURJPY)";
+    if (["AUD", "Australia"].some((x) => country.includes(x))) return "AUD pairs / risk sentiment";
+    if (["CAD", "Canada"].some((x) => country.includes(x))) return "CAD pairs (USDCAD), oil-linked moves";
+    if (["NZD", "New Zealand"].some((x) => country.includes(x))) return "NZD pairs";
+    if (["CNY", "China"].some((x) => country.includes(x))) return "risk currencies & metals (AUD, NZD, XAU)";
+    return "related FX pairs and gold";
+  })();
+
+  let why = "";
+  let how = "";
+
+  if (/non-?farm|nfp|payroll|employment change|jobless|unemployment/.test(title)) {
+    why =
+      "Jobs data is a core signal for growth and future interest-rate path. Stronger jobs → rate-hike bets; weak jobs → rate-cut bets.";
+    how =
+      "Hotter-than-forecast usually strengthens the currency; softer data often weakens it. Spreads widen and liquidity can thin for a few minutes.";
+  } else if (/cpi|inflation|pce|price index|core inflation/.test(title)) {
+    why =
+      "Inflation drives central-bank policy. Higher inflation keeps rates higher for longer; cooler inflation supports easing.";
+    how =
+      "Above-forecast inflation tends to boost the currency short-term; below-forecast often sells it. Expect fast spikes then mean-reversion.";
+  } else if (/gdp|growth/.test(title)) {
+    why = "GDP is the broad health check of the economy and shapes medium-term rate expectations.";
+    how =
+      "Stronger growth usually supports the currency; weak growth can weigh on it. Moves are often slower than NFP/CPI but still tradeable.";
+  } else if (/interest rate|rate decision|cash rate|refi|fomc|ecb|boe|rba|boj|fed/.test(title)) {
+    why =
+      "The policy rate is the main driver of currency yield. Hikes attract capital; cuts reduce it.";
+    how =
+      "A hawkish surprise (higher rates / hawkish tone) strengthens the currency; dovish surprise weakens it. Watch the statement and press conference.";
+  } else if (/retail sales|consumer spending|confidence|sentiment|pmi|ism/.test(title)) {
+    why = "Spending and business surveys preview growth before hard GDP numbers land.";
+    how =
+      "Stronger readings support the currency; weak readings can pressure it. Medium-impact prints move markets less than NFP/CPI unless far from forecast.";
+  } else if (/trade balance|current account/.test(title)) {
+    why = "Trade flows affect currency demand (exports earn FX; imports spend it).";
+    how = "A larger surplus / smaller deficit is mildly supportive; the reverse is mildly negative. Often secondary to rates data.";
+  } else if (/crude|oil|inventory/.test(title)) {
+    why = "Oil shocks hit CAD, NOK and risk appetite; energy costs also feed inflation narratives.";
+    how = "Big inventory misses can swing oil and related FX. Risk currencies may move with the oil direction.";
+  } else if (/speech|speak|testimony|minutes/.test(title)) {
+    why = "Officials can reprice rate expectations without a formal decision.";
+    how =
+      "Hawkish language → currency bid; dovish language → currency offered. Whipsaws are common if the message is mixed.";
+  } else {
+    why =
+      impact === "high"
+        ? "Marked high-impact because the print often shifts rate or growth expectations quickly."
+        : impact === "medium"
+          ? "Medium-impact: can move markets if it surprises vs forecast, but less than NFP/CPI/rate decisions."
+          : "Lower-tier release — usually limited lasting effect unless the number is a large surprise.";
+    how =
+      "Compare actual vs forecast when released. A clear beat/miss is what triggers the first impulse in price.";
+  }
+
+  const impactLine =
+    impact === "high"
+      ? "🔴 *Why high impact:* markets reprice rates/risk within seconds; spreads and slippage can jump."
+      : impact === "medium"
+        ? "🟠 *Why medium impact:* can move pairs on a surprise, but usually less violent than NFP/CPI/rates."
+        : "🟢 *Lower impact:* noise unless the surprise is extreme.";
+
+  const fc =
+    e.forecast || e.previous
+      ? `\nConsensus: forecast *${e.forecast ?? "—"}* · previous *${e.previous ?? "—"}*`
+      : "";
+
+  return (
+    `${impactLine}\n\n` +
+    `*How it tends to affect markets*\n${how}\n\n` +
+    `*Why traders care*\n${why}\n\n` +
+    `*Watch:* ${pairsHint}` +
+    fc +
+    `\n\n_Not financial advice — manage risk around the release._`
+  );
 }
 
 async function fetchForexFactory(): Promise<CalendarEvent[]> {
@@ -182,6 +309,7 @@ function formatEventLine(e: CalendarEvent): string {
 }
 
 export async function openForexNews(ctx: BotContext): Promise<void> {
+  if (!(await requirePremiumForex(ctx))) return;
   try {
     const events = await loadEvents("week");
     const upcoming = events.filter((e) => e.date.getTime() >= Date.now() - 60_000).slice(0, 20);
@@ -189,7 +317,8 @@ export async function openForexNews(ctx: BotContext): Promise<void> {
       upcoming.length === 0
         ? "No upcoming events loaded."
         : upcoming.map(formatEventLine).join("\n");
-    const text = `📰 *FOREX CALENDAR*\n━━━━━━━━━━━━━━━━━━\n\n${body}\n\n_Times: Africa/Nairobi_`;
+    const text =
+      `📰 *FOREX CALENDAR* _(Premium)_\n━━━━━━━━━━━━━━━━━━\n\n${body}\n\n_Times: Africa/Nairobi_`;
     const kb = new InlineKeyboard()
       .text("🔴 High impact only", "fxnews:high")
       .row()
@@ -215,12 +344,14 @@ export function registerForexNewsHandlers(bot: MyBot): void {
 
   bot.callbackQuery("fxnews:week", async (ctx) => {
     await ctx.answerCallbackQuery().catch(() => {});
+    if (!(await requirePremiumForex(ctx))) return;
     cache.delete("week");
     await openForexNews(ctx);
   });
 
   bot.callbackQuery("fxnews:high", async (ctx) => {
     await ctx.answerCallbackQuery().catch(() => {});
+    if (!(await requirePremiumForex(ctx))) return;
     try {
       const events = await loadEvents("high");
       const upcoming = events.filter((e) => e.date.getTime() >= Date.now() - 60_000).slice(0, 20);
@@ -228,15 +359,12 @@ export function registerForexNewsHandlers(bot: MyBot): void {
         upcoming.length === 0
           ? "No high-impact events upcoming."
           : upcoming.map(formatEventLine).join("\n");
-      await ctx.editMessageText(
-        `🔴 *HIGH IMPACT*\n━━━━━━━━━━━━━━━━━━\n\n${body}`,
-        {
-          parse_mode: "Markdown",
-          reply_markup: new InlineKeyboard()
-            .text("📅 Full week", "fxnews:week")
-            .text("🏠 Menu", "menu:main"),
-        },
-      );
+      await ctx.editMessageText(`🔴 *HIGH IMPACT* _(Premium)_\n━━━━━━━━━━━━━━━━━━\n\n${body}`, {
+        parse_mode: "Markdown",
+        reply_markup: new InlineKeyboard()
+          .text("📅 Full week", "fxnews:week")
+          .text("🏠 Menu", "menu:main"),
+      });
     } catch (err) {
       logger.warn({ err }, "fxnews high failed");
       await ctx.reply("Could not load high-impact events.");
@@ -244,15 +372,40 @@ export function registerForexNewsHandlers(bot: MyBot): void {
   });
 }
 
-async function listAlertRecipients(): Promise<number[]> {
+/** News updates (alerts) go to all approved users — Free included. */
+async function listNewsUpdateRecipients(): Promise<number[]> {
   const ids = new Set<number>();
+  const owner = Number(process.env.BOT_OWNER_ID || "0");
+  if (owner) ids.add(owner);
   try {
-    const owner = Number(process.env.BOT_OWNER_ID || "0");
-    if (owner) ids.add(owner);
-  } catch {
-    /* ignore */
+    const r = await pool.query(
+      `SELECT user_id FROM access
+       WHERE COALESCE(is_approved, false) = true
+         AND COALESCE(tier, 'free') IS DISTINCT FROM 'blocked'`,
+    );
+    for (const row of r.rows) ids.add(Number(row.user_id));
+  } catch (err) {
+    logger.warn({ err }, "listNewsUpdateRecipients failed");
   }
   return [...ids];
+}
+
+function buildPreAlertMessage(e: CalendarEvent): string {
+  const when = e.date.toLocaleString("en-GB", {
+    timeZone: "Africa/Nairobi",
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return (
+    `⏰ *NEWS IN 10 MINUTES*\n━━━━━━━━━━━━━━━━━━\n\n` +
+    `*${e.country}* — ${e.title}\n` +
+    `Time: *${when}* (Nairobi)\n` +
+    `Impact: *${e.impact.toUpperCase()}*\n\n` +
+    explainMarketImpact(e)
+  );
 }
 
 function schedulePreAlertsForDay(bot: MyBot, events: CalendarEvent[]): void {
@@ -267,12 +420,17 @@ function schedulePreAlertsForDay(bot: MyBot, events: CalendarEvent[]): void {
     const key = `${e.date.toISOString()}:${e.title}`;
     const timer = setTimeout(async () => {
       preAlertTimers.delete(key);
-      const text =
-        `⏰ *10 min* — ${e.country} ${e.title}\n` +
-        `_Impact: ${e.impact}_`;
-      for (const userId of await listAlertRecipients()) {
-        await bot.api.sendMessage(userId, text, { parse_mode: "Markdown" }).catch(() => {});
+      const text = buildPreAlertMessage(e);
+      const recipients = await listNewsUpdateRecipients();
+      for (const userId of recipients) {
+        await bot.api
+          .sendMessage(userId, text, {
+            parse_mode: "Markdown",
+            reply_markup: new InlineKeyboard().text("💳 Premium calendar", "sub:panel"),
+          })
+          .catch(() => {});
       }
+      logger.info({ title: e.title, recipients: recipients.length }, "forex 10-min news update sent");
     }, delay);
     preAlertTimers.set(key, timer);
   }
