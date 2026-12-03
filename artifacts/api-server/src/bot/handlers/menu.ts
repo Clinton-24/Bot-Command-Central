@@ -25,6 +25,7 @@ export function mainMenuKeyboard(userId?: number): InlineKeyboard {
     .text("📈 Trading", "menu:trading")
     .row()
     .text("📰 Forex News", "menu:fxnews")
+    .text("💳 Plans", "sub:panel")
     .row();
 
   if (userId && isOwner(userId)) {
