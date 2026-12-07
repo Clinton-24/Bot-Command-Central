@@ -26,6 +26,7 @@ import { registerDbLogsHandlers, registerDbLogsCallbacks } from "./handlers/dblo
 import { registerTradingHandlers } from "./handlers/trading";
 import { startTradingAlertScheduler } from "./handlers/trading-sessions";
 import { registerForexNewsHandlers, startForexNewsDailyScheduler } from "./handlers/forex-news";
+import { registerVixMonitorHandlers, startVixFearGreedMonitor } from "./handlers/vix-monitor";
 import { killSwitchMiddleware, registerKillHandlers, getKillStatus } from "./handlers/kill";
 import { activityAlertMiddleware, registerActivityCommands } from "./handlers/activity";
 import { createPgSessionStorage } from "../lib/session-store";
@@ -144,6 +145,7 @@ export function createBot(): MyBot {
   startTradingAlertScheduler(bot);
   registerReminderHandlers(bot);
   registerForexNewsHandlers(bot);
+  registerVixMonitorHandlers(bot);
   registerSubscriptionHandlers(bot);
   startPaymentAutoConfirm(bot);
   registerAIAgentHandlers(bot);
@@ -154,6 +156,7 @@ export function createBot(): MyBot {
   startDailyDigestScheduler(bot);
   startTwoHourPingScheduler(bot);
   startForexNewsDailyScheduler(bot);
+  startVixFearGreedMonitor(bot);
 
   bot.catch((err) => {
     const e = err.error as { error_code?: number; description?: string } | Error;
