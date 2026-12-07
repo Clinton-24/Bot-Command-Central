@@ -51,19 +51,23 @@ export function parseReferralPayload(payload: string | undefined): number | null
   return Number.isFinite(id) && id > 0 ? id : null;
 }
 
+/**
+ * First-time users are NOT auto-approved.
+ * Pending until admin authenticates them, or they pay via /plans (crypto wallets).
+ */
 export async function ensureAutoFreeAccess(user: {
   id: number;
   username?: string | null;
   firstName?: string | null;
-}): Promise<"created" | "already" | "blocked" | "skipped"> {
+}): Promise<"created" | "already" | "blocked" | "skipped" | "pending"> {
   if (isOwner(user.id)) return "skipped";
 
   try {
     const [existing] = await db.select().from(accessTable).where(eq(accessTable.userId, user.id));
     if (existing?.tier === "blocked") return "blocked";
     if (existing?.isApproved) return "already";
+    if (existing?.isPending) return "pending";
 
-    const now = new Date();
     await db
       .insert(accessTable)
       .values({
@@ -71,20 +75,18 @@ export async function ensureAutoFreeAccess(user: {
         username: user.username ?? null,
         firstName: user.firstName ?? null,
         tier: "free",
-        isApproved: true,
-        isPending: false,
-        approvedAt: now,
-        requestMessage: "auto-free-onboarding",
+        isApproved: false,
+        isPending: true,
+        requestMessage: "awaiting-admin-or-payment",
       })
       .onConflictDoUpdate({
         target: accessTable.userId,
         set: {
-          tier: "free",
-          isApproved: true,
-          isPending: false,
-          approvedAt: now,
           username: user.username ?? null,
           firstName: user.firstName ?? null,
+          isPending: true,
+          isApproved: false,
+          requestMessage: "awaiting-admin-or-payment",
         },
       });
 
@@ -144,7 +146,7 @@ export async function applyReferralReward(
     const ownerId = Number(process.env.BOT_OWNER_ID ?? "0");
     if (ownerId) {
       await bot.api
-        .sendMessage(ownerId, `🤝 New referral\nInvitee: ${invitee.id}\nInviter: ${inviterId}`)
+        .sendMessage(ownerId, `🤝 New referral (pending access)\nInvitee: ${invitee.id}\nInviter: ${inviterId}`)
         .catch(() => {});
     }
 
@@ -163,12 +165,11 @@ export function growthWelcomeKeyboard(asOwner = false): InlineKeyboard {
       .text("🏠 Main Menu", "menu:main");
   }
   return new InlineKeyboard()
-    .text("🤖 Try Crescent", "growth:try_crescent")
+    .text("🔓 Request access", "access:request")
+    .text("💳 Pay / Plans", "sub:panel")
     .row()
     .text("🏠 Main Menu", "menu:main")
-    .text("🔗 Invite friends", "growth:invite")
-    .row()
-    .text("💳 Upgrade", "access:plans");
+    .text("🔗 Invite friends", "growth:invite");
 }
 
 export function growthWelcomeText(
@@ -191,7 +192,7 @@ export function growthWelcomeText(
       `👑 *Owner* — Crescent quota: *Unlimited* (no daily cap).\n` +
       `Full control of access, shop, and kill switch.\n\n`;
   } else if (isNew) {
-    body += `🟢 *Free access unlocked* — 10 Crescent queries/day.\n`;
+    body += `🔒 *Access required* — request admin approval **or** pay Premium/VIP via crypto (/plans).\n`;
   } else {
     body += `🟢 Free tier: limited Crescent + shop.\n`;
   }
@@ -200,25 +201,15 @@ export function growthWelcomeText(
     body += `Invite friends → earn bonus AI queries.\n\n`;
   }
 
-  body += `_Tap Try Crescent or open the menu._`;
+  body += `_Request access or open Plans to continue._`;
   return body;
 }
 
-/** Welcome / growth buttons: Try Crescent + Invite friends */
+/** Welcome / growth buttons */
 export function registerGrowthHandlers(bot: MyBot): void {
   bot.callbackQuery("growth:try_crescent", async (ctx) => {
     await ctx.answerCallbackQuery().catch(() => {});
     if (!ctx.from) return;
-
-    try {
-      await ensureAutoFreeAccess({
-        id: ctx.from.id,
-        username: ctx.from.username ?? null,
-        firstName: ctx.from.first_name ?? null,
-      });
-    } catch (err) {
-      logger.warn({ err }, "growth:try_crescent auto-access failed");
-    }
 
     if (!(await checkCrescentAccess(ctx))) return;
     enableCrescentChat(ctx);
@@ -256,7 +247,7 @@ export function registerGrowthHandlers(bot: MyBot): void {
     await ctx.reply(
       `🔗 Your invite link\n━━━━━━━━━━━━━━━━━━\n\n` +
         `${link}\n\n` +
-        `• Friends get free access + Crescent AI\n` +
+        `• Friends still need admin approval or payment\n` +
         `• You get +${REFERRAL_BONUS_CREDITS} Crescent bonus per join\n` +
         `Share the link or use /invite.`,
     );
