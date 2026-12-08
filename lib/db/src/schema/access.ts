@@ -11,6 +11,8 @@ export const accessTable = pgTable("access", {
   isApproved: boolean("is_approved").notNull().default(false),
   isPending: boolean("is_pending").notNull().default(false),
   requestMessage: text("request_message"),
+  /** Comma-separated protocol keys: forex,trading,shop,cards,social,meetings,crescent */
+  protocols: text("protocols"),
   approvedAt: timestamp("approved_at"),
   approvedBy: bigint("approved_by", { mode: "number" }),
   expiresAt: timestamp("expires_at"),           // null = never expires
