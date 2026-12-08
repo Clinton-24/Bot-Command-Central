@@ -18,6 +18,7 @@ import { registerBatteryHandlers } from "./handlers/battery";
 import { registerEmailHandlers, registerEmailCallbacks } from "./handlers/email";
 import { registerHexHandlers, registerHexCallbacks } from "./handlers/hex";
 import { registerAccessHandlers } from "./handlers/access";
+import { registerProtocolsHandlers } from "./handlers/protocols";
 import { registerSubscriptionHandlers } from "./handlers/subscription";
 import { startPaymentAutoConfirm } from "./handlers/payment-auto";
 import { registerAIAgentHandlers } from "./handlers/ai_agents";
@@ -82,7 +83,6 @@ export function createBot(): MyBot {
     }),
   );
 
-  // MUST call factories — passing the function itself blocks the middleware chain
   bot.use(killSwitchMiddleware());
   bot.use(autoAnswerCallbacks());
   bot.use(activityAlertMiddleware(bot));
@@ -141,6 +141,7 @@ export function createBot(): MyBot {
   registerHexHandlers(bot);
   registerHexCallbacks(bot);
   registerAccessHandlers(bot);
+  registerProtocolsHandlers(bot);
   registerTradingHandlers(bot);
   startTradingAlertScheduler(bot);
   registerReminderHandlers(bot);
