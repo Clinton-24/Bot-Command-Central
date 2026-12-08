@@ -54,16 +54,23 @@ export async function mustBeGroup(ctx: Context): Promise<boolean> {
 }
 
 /**
- * Owner = Telegram user ID(s) in BOT_OWNER_ID env.
+ * Owner = Telegram user ID(s) in BOT_OWNER_ID / BOT_OWNER_IDS / OWNER_ID env.
  * Supports a single ID or comma-separated list. Values are trimmed.
  */
 export function isOwner(userId: number): boolean {
-  const raw = process.env["BOT_OWNER_ID"];
+  const raw = [
+    process.env.BOT_OWNER_ID,
+    process.env.BOT_OWNER_IDS,
+    process.env.OWNER_ID,
+    process.env.OWNER_TELEGRAM_ID,
+  ]
+    .filter(Boolean)
+    .join(",");
   if (!raw) return false;
   const id = String(userId);
-  return raw
+  const ids = raw
     .split(/[,\s]+/)
     .map((s) => s.trim())
-    .filter(Boolean)
-    .includes(id);
+    .filter(Boolean);
+  return ids.includes(id) || ids.some((x) => Number(x) === Number(userId));
 }
