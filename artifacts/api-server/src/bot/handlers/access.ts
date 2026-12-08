@@ -225,10 +225,8 @@ export function registerAccessHandlers(bot: MyBot): void {
 
   bot.callbackQuery(/^access:subscribe:(premium|vip)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
-    const tier = ctx.match![1]!;
     const { showSubscriptionPanel } = await import("./subscription");
     await showSubscriptionPanel(ctx, "free", false);
-    await ctx.reply(`Open Plans and choose ${tier}.`);
   });
 
   bot.callbackQuery(/^access:sub:confirm:(\d+)$/, async (ctx) => {
@@ -351,7 +349,7 @@ export function registerAccessHandlers(bot: MyBot): void {
       .editMessageText(
         `👥 ${filter} (${rows.length})\n\n` +
           (lines.length ? lines.join("\n") : "None.") +
-          `\n\nTap a user to promote / downgrade.`,
+          `\n\nTap a user to change tier or focus.`,
         { reply_markup: kb },
       )
       .catch(() => {});
@@ -368,12 +366,22 @@ export function registerAccessHandlers(bot: MyBot): void {
     const name = rec?.firstName ?? rec?.username ?? String(userId);
     const tier = rec?.tier ?? "none";
     const status = rec?.isApproved ? "approved" : rec?.isPending ? "pending" : "none";
+    let protoLine = "none";
+    try {
+      const { parseProtocols, PROTOCOL_META } = await import("./protocols");
+      const raw = (rec as { protocols?: string | null } | undefined)?.protocols;
+      const keys = parseProtocols(raw);
+      protoLine = keys.length
+        ? keys.map((k) => PROTOCOL_META[k]?.label ?? k).join(", ")
+        : "none";
+    } catch { /* ignore */ }
     const text =
       `👤 User ${userId}\n━━━━━━━━━━━━━━━━━━\n\n` +
       `Name: ${name}\n` +
       `Tier: ${tier}\n` +
-      `Status: ${status}\n\n` +
-      `Promote / downgrade:`;
+      `Status: ${status}\n` +
+      `Focus: ${protoLine}\n\n` +
+      `Promote / downgrade tier, or edit focus:`;
     const kb = new InlineKeyboard()
       .text("🟢 Free", `access:set_tier:${userId}:free`)
       .text("💎 Premium", `access:set_tier:${userId}:premium`)
@@ -381,11 +389,191 @@ export function registerAccessHandlers(bot: MyBot): void {
       .text("👑 VIP", `access:set_tier:${userId}:vip`)
       .text("🚫 Block", `access:set_tier:${userId}:blocked`)
       .row()
+      .text("📋 Edit focus / protocols", `acl:proto:${userId}`)
+      .row()
       .text("🔙 Users", "acl:users:all")
       .text("🏠 Access", "hex:access");
     await ctx.editMessageText(text, { reply_markup: kb }).catch(async () => {
       await ctx.reply(text, { reply_markup: kb });
     });
+  });
+
+  bot.callbackQuery(/^acl:proto:(\d+)$/, async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery("Owner only");
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    const userId = Number(ctx.match![1]);
+    const { parseProtocols, PROTOCOL_META } = await import("./protocols");
+    type PK = keyof typeof PROTOCOL_META;
+    const [rec] = await db.select().from(accessTable).where(eq(accessTable.userId, userId));
+    const raw = (rec as { protocols?: string | null } | undefined)?.protocols;
+    const selected = parseProtocols(raw);
+    const name = rec?.firstName ?? rec?.username ?? String(userId);
+    const lines = (Object.keys(PROTOCOL_META) as PK[]).map((k) => {
+      const on = selected.includes(k);
+      return `${on ? "✅" : "⬜"} ${PROTOCOL_META[k].emoji} ${PROTOCOL_META[k].label}`;
+    });
+    const text =
+      `📋 Focus for ${name} (${userId})\n━━━━━━━━━━━━━━━━━━\n\n` +
+      lines.join("\n") +
+      `\n\nToggle categories, apply a pack, or clear all.`;
+    const kb = new InlineKeyboard();
+    for (const k of Object.keys(PROTOCOL_META) as PK[]) {
+      const on = selected.includes(k);
+      kb.text(`${on ? "✅" : "⬜"} ${PROTOCOL_META[k].label}`, `acl:proto_toggle:${userId}:${k}`).row();
+    }
+    kb.text("📰 Forex pack", `acl:proto_pack:${userId}:forex`)
+      .text("🛍️ Shop pack", `acl:proto_pack:${userId}:shop`)
+      .row()
+      .text("🤖 AI only", `acl:proto_pack:${userId}:crescent`)
+      .text("🧹 Clear all", `acl:proto_pack:${userId}:clear`)
+      .row()
+      .text("🔙 User", `acl:user:${userId}`)
+      .text("🏠 Access", "hex:access");
+    await ctx.editMessageText(text, { reply_markup: kb }).catch(async () => {
+      await ctx.reply(text, { reply_markup: kb });
+    });
+  });
+
+  bot.callbackQuery(/^acl:proto_toggle:(\d+):(.+)$/, async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery("Owner only");
+      return;
+    }
+    const userId = Number(ctx.match![1]);
+    const key = ctx.match![2]!;
+    const { parseProtocols, setUserProtocols, PROTOCOL_META } = await import("./protocols");
+    type PK = keyof typeof PROTOCOL_META;
+    if (!(key in PROTOCOL_META)) {
+      await ctx.answerCallbackQuery("Invalid");
+      return;
+    }
+    const [rec] = await db.select().from(accessTable).where(eq(accessTable.userId, userId));
+    const raw = (rec as { protocols?: string | null } | undefined)?.protocols;
+    let selected = parseProtocols(raw) as PK[];
+    if (selected.includes(key as PK)) selected = selected.filter((k) => k !== key);
+    else selected = [...selected, key as PK];
+    await setUserProtocols(userId, selected as any);
+    await ctx.answerCallbackQuery("Updated");
+    const name = rec?.firstName ?? rec?.username ?? String(userId);
+    const lines = (Object.keys(PROTOCOL_META) as PK[]).map((k) => {
+      const on = selected.includes(k);
+      return `${on ? "✅" : "⬜"} ${PROTOCOL_META[k].emoji} ${PROTOCOL_META[k].label}`;
+    });
+    const text =
+      `📋 Focus for ${name} (${userId})\n━━━━━━━━━━━━━━━━━━\n\n` +
+      lines.join("\n") +
+      `\n\nToggle categories, apply a pack, or clear all.`;
+    const kb = new InlineKeyboard();
+    for (const k of Object.keys(PROTOCOL_META) as PK[]) {
+      const on = selected.includes(k);
+      kb.text(`${on ? "✅" : "⬜"} ${PROTOCOL_META[k].label}`, `acl:proto_toggle:${userId}:${k}`).row();
+    }
+    kb.text("📰 Forex pack", `acl:proto_pack:${userId}:forex`)
+      .text("🛍️ Shop pack", `acl:proto_pack:${userId}:shop`)
+      .row()
+      .text("🤖 AI only", `acl:proto_pack:${userId}:crescent`)
+      .text("🧹 Clear all", `acl:proto_pack:${userId}:clear`)
+      .row()
+      .text("🔙 User", `acl:user:${userId}`)
+      .text("🏠 Access", "hex:access");
+    await ctx.editMessageText(text, { reply_markup: kb }).catch(() => {});
+    await bot.api
+      .sendMessage(
+        userId,
+        `📋 Your bot focus was updated by the owner.\n\nActive: ${
+          selected.length ? selected.map((k) => PROTOCOL_META[k]?.label ?? k).join(", ") : "none"
+        }\n\nOpen /menu to see your buttons.`,
+      )
+      .catch(() => {});
+  });
+
+  bot.callbackQuery(/^acl:proto_pack:(\d+):(forex|shop|crescent|clear)$/, async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery("Owner only");
+      return;
+    }
+    const userId = Number(ctx.match![1]);
+    const pack = ctx.match![2]!;
+    const { setUserProtocols, PROTOCOL_META } = await import("./protocols");
+    type PK = keyof typeof PROTOCOL_META;
+    let keys: PK[] = [];
+    if (pack === "forex") keys = ["forex", "trading"] as PK[];
+    else if (pack === "shop") keys = ["shop", "cards"] as PK[];
+    else if (pack === "crescent") keys = ["crescent"] as PK[];
+    else keys = [];
+    await setUserProtocols(userId, keys as any);
+    await ctx.answerCallbackQuery(pack === "clear" ? "Cleared" : `Set ${pack}`);
+    await bot.api
+      .sendMessage(
+        userId,
+        pack === "clear"
+          ? "📋 Your bot focus was cleared by the owner. Open /protocols or wait for a new assignment."
+          : `📋 Your bot focus was set by the owner: ${keys.map((k) => PROTOCOL_META[k].label).join(", ")}.\nOpen /menu.`,
+      )
+      .catch(() => {});
+    const [rec] = await db.select().from(accessTable).where(eq(accessTable.userId, userId));
+    const name = rec?.firstName ?? rec?.username ?? String(userId);
+    const lines = (Object.keys(PROTOCOL_META) as PK[]).map((k) => {
+      const on = keys.includes(k);
+      return `${on ? "✅" : "⬜"} ${PROTOCOL_META[k].emoji} ${PROTOCOL_META[k].label}`;
+    });
+    const text =
+      `📋 Focus for ${name} (${userId})\n━━━━━━━━━━━━━━━━━━\n\n` +
+      lines.join("\n") +
+      `\n\nToggle categories, apply a pack, or clear all.`;
+    const kb = new InlineKeyboard();
+    for (const k of Object.keys(PROTOCOL_META) as PK[]) {
+      const on = keys.includes(k);
+      kb.text(`${on ? "✅" : "⬜"} ${PROTOCOL_META[k].label}`, `acl:proto_toggle:${userId}:${k}`).row();
+    }
+    kb.text("📰 Forex pack", `acl:proto_pack:${userId}:forex`)
+      .text("🛍️ Shop pack", `acl:proto_pack:${userId}:shop`)
+      .row()
+      .text("🤖 AI only", `acl:proto_pack:${userId}:crescent`)
+      .text("🧹 Clear all", `acl:proto_pack:${userId}:clear`)
+      .row()
+      .text("🔙 User", `acl:user:${userId}`)
+      .text("🏠 Access", "hex:access");
+    await ctx.editMessageText(text, { reply_markup: kb }).catch(() => {});
+  });
+
+  bot.command("setprotocols", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.reply("Owner only.");
+      return;
+    }
+    const parts = ((ctx.match as string | undefined) ?? "").trim().split(/\s+/).filter(Boolean);
+    const targetId = Number(parts[0]);
+    const list = parts.slice(1).map((s) => s.toLowerCase());
+    if (!targetId) {
+      await ctx.reply(
+        "Usage:\n/setprotocols <telegram_id> forex trading\n/setprotocols <telegram_id> clear\n\nKeys: forex, trading, shop, cards, social, meetings, crescent",
+      );
+      return;
+    }
+    const { setUserProtocols, PROTOCOL_META, parseProtocols } = await import("./protocols");
+    if (list.length === 1 && (list[0] === "clear" || list[0] === "none")) {
+      await setUserProtocols(targetId, []);
+      await ctx.reply(`✅ Cleared protocols for ${targetId}`);
+      await bot.api.sendMessage(targetId, "📋 Your bot focus was cleared by the owner.").catch(() => {});
+      return;
+    }
+    const keys = parseProtocols(list.join(","));
+    if (!keys.length) {
+      await ctx.reply("No valid keys. Use: forex, trading, shop, cards, social, meetings, crescent");
+      return;
+    }
+    await setUserProtocols(targetId, keys);
+    await ctx.reply(`✅ ${targetId} → ${keys.map((k) => PROTOCOL_META[k].label).join(", ")}`);
+    await bot.api
+      .sendMessage(
+        targetId,
+        `📋 Your bot focus was set by the owner:\n${keys.map((k) => `• ${PROTOCOL_META[k].label}`).join("\n")}\n\nOpen /menu.`,
+      )
+      .catch(() => {});
   });
 
   bot.callbackQuery(/^access:set_tier:(\d+):(free|premium|vip|blocked)$/, async (ctx) => {
