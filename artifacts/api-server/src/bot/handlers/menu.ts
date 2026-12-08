@@ -65,7 +65,7 @@ export async function sendMainMenu(ctx: BotContext): Promise<void> {
         `Access required to use the panel.`,
       {
         reply_markup: new InlineKeyboard()
-          .text("🔄 Unlock free access", "growth:try_crescent")
+          .text("🔓 Request access", "access:request")
           .row()
           .text("💳 Premium / VIP", "sub:panel"),
       },
@@ -133,9 +133,11 @@ export function registerMenuHandlers(bot: MyBot): void {
     const text = ctx.message.text;
     const cmd = text.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
 
-    if (cmd === "/exit" || cmd.startsWith("/exit@")) {
+    if (cmd === "/exit" || cmd.startsWith("/exit@") || cmd === "exit") {
       const { disableCrescentChat } = await import("./hexagon");
       disableCrescentChat(ctx);
+      ctx.session.crescentMode = false;
+      ctx.session.pendingAction = undefined;
       await ctx.reply(
         "👋 Left Crescent chat mode.\n\nI will stay quiet until you open Crescent again (/crescent or Try Crescent).",
       );
@@ -195,7 +197,10 @@ export function registerMenuHandlers(bot: MyBot): void {
     }
 
     if (ctx.session.crescentMode || action === "hexagon:input" || action === "hexagon:imagine") {
-      // Always pass the actual user text — calling without input made the model invent "image received" replies
+      // Commands must never be answered by the AI model
+      if ((text ?? "").trim().startsWith("/")) {
+        return next();
+      }
       await handleHexagonMessage(ctx, text ?? "");
       return;
     }
@@ -255,10 +260,10 @@ export function registerMenuHandlers(bot: MyBot): void {
 
   bot.callbackQuery("crescent:exit", async (ctx) => {
     await ctx.answerCallbackQuery();
+    const { disableCrescentChat } = await import("./hexagon");
+    disableCrescentChat(ctx);
     ctx.session.crescentMode = false;
-    if (ctx.session.pendingAction === "hexagon:input" || ctx.session.pendingAction === "hexagon:imagine") {
-      ctx.session.pendingAction = undefined;
-    }
+    ctx.session.pendingAction = undefined;
     await ctx.reply("👋 Left Crescent chat mode.");
   });
 
