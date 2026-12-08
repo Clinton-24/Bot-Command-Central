@@ -146,6 +146,62 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
     const addrs = await getPaymentAddresses();
     const hasCryptoBot = !!process.env.CRYPTOBOT_API_TOKEN;
 
+    if (hasCryptoBot) {
+      try {
+        const userId = ctx.from!.id;
+        const asset = "USDT" as CryptoBotAsset;
+        const [row] = await db
+          .insert(tierSubscriptionsTable)
+          .values({
+            userId,
+            tier: targetTier,
+            amount: price.toFixed(2),
+            coin: "CRYPTOBOT",
+            address: "cryptobot",
+            reference: `SUB-CB-${userId}-${Date.now()}`,
+            status: "pending",
+          })
+          .returning();
+        if (!row) throw new Error("insert failed");
+        const invoice = await createCryptoBotInvoice({
+          asset,
+          amount: price,
+          subscriptionId: row.id,
+          productName: `${label} 30 days`,
+          userId,
+        });
+        await db
+          .update(tierSubscriptionsTable)
+          .set({ invoiceId: invoice.invoice_id, reference: `SUB-${row.id}` })
+          .where(eq(tierSubscriptionsTable.id, row.id));
+        const payUrl = invoice.bot_invoice_url || invoice.pay_url;
+        if (payUrl) {
+          const text =
+            `${emoji} *${label}* — pay to activate\n━━━━━━━━━━━━━━━━━━\n\n` +
+            `💵 *$${price}* / 30 days · ${aiLimit} AI queries/day\n\n` +
+            `Tap *Pay now*. After payment the bot *activates your plan automatically*\n` +
+            `(CryptoBot / on-chain auto-check every ~45s).\n\n` +
+            `_Owner can also approve you from the access panel._`;
+          const kb = new InlineKeyboard()
+            .url("💳 Pay now", payUrl)
+            .row()
+            .text("✅ I paid — verify", `sub:check:${row.id}`)
+            .row()
+            .text("Other methods", `sub:methods:${targetTier}`)
+            .row()
+            .text("🔙 Plans", "sub:panel");
+          try {
+            await ctx.editMessageText(text, { parse_mode: "Markdown", reply_markup: kb });
+          } catch {
+            await ctx.reply(text, { parse_mode: "Markdown", reply_markup: kb });
+          }
+          return;
+        }
+      } catch (err) {
+        logger.error({ err }, "auto CryptoBot on plan tap failed");
+      }
+    }
+
     const kb = new InlineKeyboard();
     if (hasCryptoBot) {
       for (const asset of CRYPTOBOT_ASSETS.slice(0, 6)) {
@@ -171,8 +227,39 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
       `*Pay options*\n` +
       (hasCryptoBot ? `⚡ *CryptoBot* — pay in Telegram → *auto-activates*\n` : "") +
       `💳 *On-chain* — send to official wallet → bot *auto-checks* the chain\n\n` +
-      `_Owner confirm remains as backup._`;
+      `_Owner can also authorise you from the access panel._`;
 
+    try {
+      await ctx.editMessageText(text, { parse_mode: "Markdown", reply_markup: kb });
+    } catch {
+      await ctx.reply(text, { parse_mode: "Markdown", reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^sub:methods:(premium|vip)$/, async (ctx) => {
+    await ctx.answerCallbackQuery();
+    if (isOwner(ctx.from!.id)) return;
+    const targetTier = ctx.match![1] as "premium" | "vip";
+    const emoji = TIER_EMOJI[targetTier] ?? "";
+    const label = TIER_LABEL[targetTier] ?? targetTier;
+    const price = TIER_PRICES[targetTier]?.monthly ?? 10;
+    const addrs = await getPaymentAddresses();
+    const hasCryptoBot = !!process.env.CRYPTOBOT_API_TOKEN;
+    const kb = new InlineKeyboard();
+    if (hasCryptoBot) {
+      for (const asset of CRYPTOBOT_ASSETS.slice(0, 6)) {
+        kb.text(`⚡ ${asset}`, `sub:cb:${targetTier}:${asset}`).row();
+      }
+    }
+    if (addrs?.bnb) {
+      kb.text("💳 USDT-BEP20", `sub:manual:${targetTier}:USDT-BEP20`).row();
+      kb.text("💳 BNB", `sub:manual:${targetTier}:BNB`).row();
+    }
+    if (addrs?.trc20) {
+      kb.text("💳 USDT-TRC20", `sub:manual:${targetTier}:USDT-TRC20`).row();
+    }
+    kb.text("🔙 Plans", "sub:panel");
+    const text = `${emoji} *${label}* — choose payment\n$${price} / 30 days`;
     try {
       await ctx.editMessageText(text, { parse_mode: "Markdown", reply_markup: kb });
     } catch {
