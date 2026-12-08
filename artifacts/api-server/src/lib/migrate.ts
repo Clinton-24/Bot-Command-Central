@@ -98,6 +98,10 @@ export async function runMigrations(): Promise<void> {
       );
     `);
 
+    await client.query(`
+      ALTER TABLE access ADD COLUMN IF NOT EXISTS protocols TEXT;
+    `);
+
     logger.info("Startup migrations completed");
   } catch (err) {
     logger.error({ err }, "Startup migrations failed");
