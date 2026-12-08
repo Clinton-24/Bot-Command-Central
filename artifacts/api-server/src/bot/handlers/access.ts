@@ -13,13 +13,9 @@ export const PREMIUM_MONTHLY_PRICE_DEFAULT = 20;
 const TIER_RANK: Record<string, number> = { free: 1, premium: 2, vip: 3 };
 
 export function premiumMonthlyPrice(): number {
-  const n = Number(process.env["PREMIUM_MONTHLY_PRICE"] ?? String(PREMIUM_MONTHLY_PRICE_DEFAULT));
+  const n = Number(process.env.PREMIUM_MONTHLY_PRICE ?? PREMIUM_MONTHLY_PRICE_DEFAULT);
   return Number.isFinite(n) && n > 0 ? n : PREMIUM_MONTHLY_PRICE_DEFAULT;
 }
-export function tierMonthlyPrice(tier: "premium" | "vip"): number {
-  return tier === "vip" ? VIP_MONTHLY_PRICE : premiumMonthlyPrice();
-}
-export function tierRank(tier: string): number { return TIER_RANK[tier] ?? 0; }
 
 export async function getAccess(userId: number) {
   const [record] = await db.select().from(accessTable).where(eq(accessTable.userId, userId));
@@ -33,10 +29,10 @@ export async function getAccess(userId: number) {
 export async function getProductPriceLimit(userId: number): Promise<number | null> {
   if (isOwner(userId)) return Number.POSITIVE_INFINITY;
   const access = await getAccess(userId);
-  if (!access || !access.isApproved || access.tier === "blocked") return null;
-  if (access.tier === "premium") return Number.POSITIVE_INFINITY;
-  if (access.tier === "vip") return 50;
-  return 20;
+  if (!access?.isApproved || access.tier === "blocked") return null;
+  if (access.tier === "vip") return Number.POSITIVE_INFINITY;
+  if (access.tier === "premium") return 500;
+  return 50;
 }
 
 export async function checkAccess(ctx: BotContext, requiredTier: "free" | "premium" | "vip" = "free"): Promise<boolean> {
@@ -57,8 +53,10 @@ export async function checkAccess(ctx: BotContext, requiredTier: "free" | "premi
       await ctx.reply("Access pending approval.");
       return false;
     }
-    if (tierRank(record.tier) < tierRank(requiredTier)) {
-      await ctx.reply(`${TIER_LABEL[requiredTier]} required. Your tier: ${record.tier}`);
+    const need = TIER_RANK[requiredTier] ?? 1;
+    const have = TIER_RANK[record.tier] ?? 0;
+    if (have < need) {
+      await ctx.reply(`This feature needs ${TIER_LABEL[requiredTier] ?? requiredTier}. Use /plans.`);
       return false;
     }
     return true;
@@ -72,25 +70,16 @@ export async function checkCrescentAccess(ctx: BotContext): Promise<boolean> {
   const userId = ctx.from?.id;
   if (!userId) return false;
   if (isOwner(userId)) return true;
-  try {
-    const record = await getAccess(userId);
-    if (record?.tier === "blocked") {
-      await ctx.reply("Access denied. Your account is blocked.");
-      return false;
-    }
-    return true;
-  } catch {
-    return true;
+  const record = await getAccess(userId);
+  if (!record || record.tier === "blocked") {
+    await ctx.reply("Access required for Crescent. Request access or /plans.");
+    return false;
   }
-}
-
-export function subscriptionPlansKeyboard(): InlineKeyboard {
-  return new InlineKeyboard()
-    .text(`Premium — $${premiumMonthlyPrice()}/30 days`, "access:subscribe:premium")
-    .row()
-    .text(`VIP — $${VIP_MONTHLY_PRICE}/30 days`, "access:subscribe:vip")
-    .row()
-    .text("Back", "menu:main");
+  if (!record.isApproved) {
+    await ctx.reply("Access pending approval.");
+    return false;
+  }
+  return true;
 }
 
 export async function confirmTierSubscription(subscriptionId: number, userId: number, invoiceId?: number): Promise<boolean> {
@@ -114,14 +103,27 @@ export async function confirmTierSubscription(subscriptionId: number, userId: nu
       if (current?.tier === "blocked") return false;
       const paidTier = subscription.tier;
       const currentIsActive = !!current?.isApproved && (!current.expiresAt || current.expiresAt > startsAt);
-      const keepHigher = currentIsActive && current && tierRank(current.tier) > tierRank(paidTier);
-      const tier = keepHigher ? current.tier : paidTier;
-      const ownerId = Number(process.env["BOT_OWNER_ID"] ?? "0") || null;
+      const currentRank = currentIsActive ? (TIER_RANK[current?.tier ?? "free"] ?? 0) : 0;
+      const paidRank = TIER_RANK[paidTier] ?? 0;
+      const nextTier = paidRank >= currentRank ? paidTier : (current?.tier ?? paidTier);
       await tx.insert(accessTable).values({
-        userId, tier, isApproved: true, isPending: false, approvedAt: startsAt, approvedBy: ownerId, expiresAt,
+        userId,
+        tier: nextTier,
+        isApproved: true,
+        isPending: false,
+        approvedAt: startsAt,
+        expiresAt,
       }).onConflictDoUpdate({
         target: accessTable.userId,
-        set: { tier, isApproved: true, isPending: false, approvedAt: startsAt, approvedBy: ownerId, expiresAt, blockedAt: null, blockedReason: null },
+        set: {
+          tier: nextTier,
+          isApproved: true,
+          isPending: false,
+          approvedAt: startsAt,
+          expiresAt,
+          blockedAt: null,
+          blockedReason: null,
+        },
       });
       return true;
     });
@@ -132,36 +134,49 @@ export async function confirmTierSubscription(subscriptionId: number, userId: nu
 }
 
 export async function handleInviteCode(bot: MyBot, ctx: BotContext, code: string): Promise<void> {
-  const userId = ctx.from!.id;
-  const name = ctx.from!.first_name ?? "User";
-  const normalized = code.trim().toUpperCase();
-  try {
-    const [invite] = await db.select().from(inviteCodesTable).where(eq(inviteCodesTable.code, normalized));
-    if (!invite || !invite.isActive) {
-      await ctx.reply("Invalid or inactive invite code.");
-      return;
-    }
-    if ((invite.usedCount ?? 0) >= (invite.maxUses ?? 1)) {
-      await ctx.reply("Invite code fully used.");
-      return;
-    }
-    const tier = ["free", "premium", "vip"].includes(invite.tier) ? invite.tier : "free";
-    const now = new Date();
-    const expiresAt = tier === "free" ? null : new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-    await db.insert(accessTable).values({
-      userId, username: ctx.from!.username, firstName: name, tier,
-      isApproved: true, isPending: false, approvedAt: now, approvedBy: invite.createdBy ?? null,
-      inviteCode: invite.code, expiresAt,
-    }).onConflictDoUpdate({
-      target: accessTable.userId,
-      set: { tier, isApproved: true, isPending: false, approvedAt: now, inviteCode: invite.code, expiresAt },
-    });
-    await db.update(inviteCodesTable).set({ usedCount: (invite.usedCount ?? 0) + 1 }).where(eq(inviteCodesTable.id, invite.id));
-    await ctx.reply(`Access granted as ${TIER_LABEL[tier] ?? tier}.`);
-  } catch (err) {
-    logger.error({ err }, "handleInviteCode failed");
-    await ctx.reply("Could not apply invite code. Try again.");
+  const userId = ctx.from?.id;
+  if (!userId) return;
+  if (isOwner(userId)) {
+    await ctx.reply("Owner — invite not needed.");
+    return;
   }
+  const [invite] = await db.select().from(inviteCodesTable).where(eq(inviteCodesTable.code, code.toUpperCase()));
+  if (!invite || !invite.isActive) {
+    await ctx.reply("Invalid or inactive invite code.");
+    return;
+  }
+  if (invite.maxUses != null && (invite.usedCount ?? 0) >= invite.maxUses) {
+    await ctx.reply("This invite code has reached its limit.");
+    return;
+  }
+  const now = new Date();
+  const expiresAt = invite.tier === "premium" || invite.tier === "vip"
+    ? new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000)
+    : null;
+  await db.insert(accessTable).values({
+    userId,
+    username: ctx.from?.username ?? null,
+    firstName: ctx.from?.first_name ?? null,
+    tier: invite.tier,
+    isApproved: true,
+    isPending: false,
+    approvedAt: now,
+    expiresAt,
+    requestMessage: `invite:${invite.code}`,
+  }).onConflictDoUpdate({
+    target: accessTable.userId,
+    set: {
+      tier: invite.tier,
+      isApproved: true,
+      isPending: false,
+      approvedAt: now,
+      expiresAt,
+      username: ctx.from?.username ?? null,
+      firstName: ctx.from?.first_name ?? null,
+    },
+  });
+  await db.update(inviteCodesTable).set({ usedCount: (invite.usedCount ?? 0) + 1 }).where(eq(inviteCodesTable.id, invite.id));
+  await ctx.reply(`✅ Invite accepted. Tier: ${TIER_LABEL[invite.tier] ?? invite.tier}`);
 }
 
 function accessPanelKeyboard(): InlineKeyboard {
@@ -176,8 +191,7 @@ function accessPanelKeyboard(): InlineKeyboard {
     .text("Invite Codes", "acl:invites")
     .row()
     .text("Generate Invite", "acl:invite:generate")
-    .row()
-    .text("Hex Panel", "hex:main");
+    .text("🏠 Menu", "menu:main");
 }
 
 export function registerAccessHandlers(bot: MyBot): void {
@@ -193,40 +207,28 @@ export function registerAccessHandlers(bot: MyBot): void {
   bot.callbackQuery("access:request", async (ctx) => {
     await ctx.answerCallbackQuery();
     ctx.session.pendingAction = "access:message";
-    await ctx.reply("Send a short message explaining why you want access:");
+    await ctx.reply("Send a short message for the owner (why you need access).");
   });
 
   bot.callbackQuery("access:invite", async (ctx) => {
     await ctx.answerCallbackQuery();
-    ctx.session.pendingAction = "access:code";
-    await ctx.reply("Send an invite code, or the @username / Telegram ID of who invited you:");
+    ctx.session.pendingAction = "access:invite_code";
+    await ctx.reply("Send your invite code.");
   });
 
   bot.callbackQuery("access:plans", async (ctx) => {
-    await ctx.answerCallbackQuery().catch(() => {});
-    const text = `ACCESS PLANS\n\nFree — products up to $20 (referral)\nPremium — $${premiumMonthlyPrice()}/30 days\nVIP — $${VIP_MONTHLY_PRICE}/30 days`;
-    try {
-      await ctx.editMessageText(text, { reply_markup: subscriptionPlansKeyboard() });
-    } catch {
-      await ctx.reply(text, { reply_markup: subscriptionPlansKeyboard() });
-    }
+    await ctx.answerCallbackQuery();
+    const { showSubscriptionPanel } = await import("./subscription");
+    const rec = ctx.from ? await getAccess(ctx.from.id).catch(() => null) : null;
+    await showSubscriptionPanel(ctx, rec?.tier ?? "free", isOwner(ctx.from!.id));
   });
 
   bot.callbackQuery(/^access:subscribe:(premium|vip)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
-    const tier = ctx.match![1] as "premium" | "vip";
-    const text =
-      `Subscribe ${TIER_LABEL[tier]} — $${tierMonthlyPrice(tier)}/30 days\n\n` +
-      `Ask the owner to Approve ${tier} for your user id after payment, or use an invite code.`;
-    try {
-      await ctx.editMessageText(text, {
-        reply_markup: new InlineKeyboard().text("Back to plans", "access:plans").row().text("Main Menu", "menu:main"),
-      });
-    } catch {
-      await ctx.reply(text, {
-        reply_markup: new InlineKeyboard().text("Back to plans", "access:plans").row().text("Main Menu", "menu:main"),
-      });
-    }
+    const tier = ctx.match![1]!;
+    const { showSubscriptionPanel } = await import("./subscription");
+    await showSubscriptionPanel(ctx, "free", false);
+    await ctx.reply(`Open Plans and choose ${tier}.`);
   });
 
   bot.callbackQuery(/^access:sub:confirm:(\d+)$/, async (ctx) => {
@@ -234,32 +236,20 @@ export function registerAccessHandlers(bot: MyBot): void {
       await ctx.answerCallbackQuery("Owner only");
       return;
     }
-    const subscriptionId = Number(ctx.match![1]);
-    try {
-      const [subscription] = await db.select().from(tierSubscriptionsTable).where(eq(tierSubscriptionsTable.id, subscriptionId));
-      if (!subscription) {
-        await ctx.answerCallbackQuery("Not found");
-        return;
-      }
-      const granted = await confirmTierSubscription(subscriptionId, Number(subscription.userId));
-      await ctx.answerCallbackQuery(granted ? "Confirmed" : "Could not activate");
-      await ctx.editMessageText(
-        granted
-          ? `Activated ${subscription.tier} for ${subscription.userId} (30 days)`
-          : "Could not activate this subscription.",
-      ).catch(() => {});
-      if (granted) {
-        await bot.api.sendMessage(
-          Number(subscription.userId),
-          `Your ${TIER_LABEL[subscription.tier] ?? subscription.tier} access is active for 30 days.`,
-          { reply_markup: new InlineKeyboard().text("Main Menu", "menu:main") },
-        ).catch(() => {});
-      }
-    } catch (err) {
-      logger.error({ err, subscriptionId }, "access:sub:confirm failed");
-      await ctx.answerCallbackQuery("Error");
-      await ctx.editMessageText("Activation failed. Try Approve from Access panel.").catch(() => {});
-    }
+    const userId = Number(ctx.match![1]);
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    await db.insert(accessTable).values({
+      userId, tier: "premium", isApproved: true, isPending: false, approvedAt: now, approvedBy: ctx.from.id, expiresAt,
+    }).onConflictDoUpdate({
+      target: accessTable.userId,
+      set: { tier: "premium", isApproved: true, isPending: false, approvedAt: now, approvedBy: ctx.from.id, expiresAt },
+    });
+    await ctx.answerCallbackQuery("Confirmed");
+    await ctx.editMessageText(`✅ User ${userId} → Premium`);
+    await bot.api.sendMessage(userId, "✅ Premium activated by owner.", {
+      reply_markup: new InlineKeyboard().text("🏠 Menu", "menu:main"),
+    }).catch(() => {});
   });
 
   bot.callbackQuery(/^access:sub:reject:(\d+)$/, async (ctx) => {
@@ -267,10 +257,10 @@ export function registerAccessHandlers(bot: MyBot): void {
       await ctx.answerCallbackQuery("Owner only");
       return;
     }
-    const subscriptionId = Number(ctx.match![1]);
-    await db.update(tierSubscriptionsTable).set({ status: "cancelled" }).where(eq(tierSubscriptionsTable.id, subscriptionId));
+    const userId = Number(ctx.match![1]);
     await ctx.answerCallbackQuery("Rejected");
-    await ctx.editMessageText("Rejected.").catch(() => {});
+    await ctx.editMessageText("Rejected.");
+    await bot.api.sendMessage(userId, "Payment/access request was rejected.").catch(() => {});
   });
 
   bot.callbackQuery(/^access:approve:(\d+):(free|premium|vip)$/, async (ctx) => {
@@ -291,14 +281,13 @@ export function registerAccessHandlers(bot: MyBot): void {
       });
       await ctx.answerCallbackQuery("Approved");
       const daysNote = expiresAt ? " (30 days)" : "";
-      await ctx.editMessageText(`Approved ${userId} as ${TIER_LABEL[tier] ?? tier}${daysNote}`).catch(() => {});
-      await bot.api.sendMessage(userId, `Access approved as ${TIER_LABEL[tier] ?? tier}${daysNote}.`, {
-        reply_markup: new InlineKeyboard().text("Main Menu", "menu:main"),
+      await ctx.editMessageText(`✅ Approved ${userId} as ${tier}${daysNote}`);
+      await bot.api.sendMessage(userId, `✅ Access approved: ${TIER_LABEL[tier] ?? tier}${daysNote}`, {
+        reply_markup: new InlineKeyboard().text("🏠 Menu", "menu:main"),
       }).catch(() => {});
     } catch (err) {
       logger.error({ err, userId, tier }, "access:approve failed");
       await ctx.answerCallbackQuery("Error");
-      await ctx.editMessageText("Could not update access. Try again.").catch(() => {});
     }
   });
 
@@ -308,10 +297,15 @@ export function registerAccessHandlers(bot: MyBot): void {
       return;
     }
     const userId = Number(ctx.match![1]);
-    await db.update(accessTable).set({ isPending: false, isApproved: false }).where(eq(accessTable.userId, userId));
+    await db.insert(accessTable).values({
+      userId, tier: "blocked", isApproved: false, isPending: false, blockedAt: new Date(), blockedReason: "denied",
+    }).onConflictDoUpdate({
+      target: accessTable.userId,
+      set: { tier: "blocked", isApproved: false, isPending: false, blockedAt: new Date(), blockedReason: "denied" },
+    });
     await ctx.answerCallbackQuery("Denied");
-    await ctx.editMessageText(`Denied ${userId}`).catch(() => {});
-    await bot.api.sendMessage(userId, "Access request denied.").catch(() => {});
+    await ctx.editMessageText(`Denied ${userId}`);
+    await bot.api.sendMessage(userId, "Your access request was denied.").catch(() => {});
   });
 
   bot.callbackQuery("hex:access", async (ctx) => {
@@ -322,10 +316,8 @@ export function registerAccessHandlers(bot: MyBot): void {
     await ctx.answerCallbackQuery();
     const all = await db.select().from(accessTable);
     const pending = all.filter((a) => a.isPending);
-    const approved = all.filter((a) => a.isApproved);
-    const blocked = all.filter((a) => a.tier === "blocked");
     await ctx.editMessageText(
-      `ACCESS CONTROL\n${all.length} users · ${approved.length} approved · ${pending.length} pending · ${blocked.length} blocked`,
+      `ACCESS CONTROL\nUsers: ${all.length} · Pending: ${pending.length}`,
       { reply_markup: accessPanelKeyboard() },
     ).catch(() => {});
   });
@@ -342,15 +334,166 @@ export function registerAccessHandlers(bot: MyBot): void {
     else if (filter === "premium") rows = rows.filter((r) => r.tier === "premium" && r.isApproved);
     else if (filter === "vip") rows = rows.filter((r) => r.tier === "vip" && r.isApproved);
     else if (filter === "blocked") rows = rows.filter((r) => r.tier === "blocked");
-    const lines = rows.slice(0, 30).map((r) => {
+    const slice = rows.slice(0, 20);
+    const lines = slice.map((r) => {
       const emoji = TIER_EMOJI[r.tier] ?? "•";
       const name = r.firstName ?? r.username ?? String(r.userId);
       const status = r.isApproved ? "OK" : r.isPending ? "PEND" : "-";
       return `${emoji} ${status} ${name} (${r.userId})`;
     });
-    await ctx.editMessageText(`${filter} (${rows.length})\n\n${lines.length ? lines.join("\n") : "None."}`, {
-      reply_markup: accessPanelKeyboard(),
-    }).catch(() => {});
+    const kb = new InlineKeyboard();
+    for (const r of slice) {
+      const name = (r.firstName ?? r.username ?? String(r.userId)).slice(0, 18);
+      kb.text(`${TIER_EMOJI[r.tier] ?? "•"} ${name}`, `acl:user:${r.userId}`).row();
+    }
+    kb.text("🔙 Access panel", "hex:access");
+    await ctx
+      .editMessageText(
+        `👥 ${filter} (${rows.length})\n\n` +
+          (lines.length ? lines.join("\n") : "None.") +
+          `\n\nTap a user to promote / downgrade.`,
+        { reply_markup: kb },
+      )
+      .catch(() => {});
+  });
+
+  bot.callbackQuery(/^acl:user:(\d+)$/, async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery("Owner only");
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    const userId = Number(ctx.match![1]);
+    const [rec] = await db.select().from(accessTable).where(eq(accessTable.userId, userId));
+    const name = rec?.firstName ?? rec?.username ?? String(userId);
+    const tier = rec?.tier ?? "none";
+    const status = rec?.isApproved ? "approved" : rec?.isPending ? "pending" : "none";
+    const text =
+      `👤 User ${userId}\n━━━━━━━━━━━━━━━━━━\n\n` +
+      `Name: ${name}\n` +
+      `Tier: ${tier}\n` +
+      `Status: ${status}\n\n` +
+      `Promote / downgrade:`;
+    const kb = new InlineKeyboard()
+      .text("🟢 Free", `access:set_tier:${userId}:free`)
+      .text("💎 Premium", `access:set_tier:${userId}:premium`)
+      .row()
+      .text("👑 VIP", `access:set_tier:${userId}:vip`)
+      .text("🚫 Block", `access:set_tier:${userId}:blocked`)
+      .row()
+      .text("🔙 Users", "acl:users:all")
+      .text("🏠 Access", "hex:access");
+    await ctx.editMessageText(text, { reply_markup: kb }).catch(async () => {
+      await ctx.reply(text, { reply_markup: kb });
+    });
+  });
+
+  bot.callbackQuery(/^access:set_tier:(\d+):(free|premium|vip|blocked)$/, async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery("Owner only");
+      return;
+    }
+    const userId = Number(ctx.match![1]);
+    const tier = ctx.match![2]!;
+    const now = new Date();
+    const expiresAt =
+      tier === "premium" || tier === "vip" ? new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000) : null;
+    try {
+      await db
+        .insert(accessTable)
+        .values({
+          userId,
+          tier,
+          isApproved: tier !== "blocked",
+          isPending: false,
+          approvedAt: tier !== "blocked" ? now : null,
+          approvedBy: ctx.from.id,
+          expiresAt,
+          blockedAt: tier === "blocked" ? now : null,
+          blockedReason: tier === "blocked" ? "owner-set" : null,
+        })
+        .onConflictDoUpdate({
+          target: accessTable.userId,
+          set: {
+            tier,
+            isApproved: tier !== "blocked",
+            isPending: false,
+            approvedAt: tier !== "blocked" ? now : null,
+            approvedBy: ctx.from.id,
+            expiresAt,
+            blockedAt: tier === "blocked" ? now : null,
+            blockedReason: tier === "blocked" ? "owner-set" : null,
+          },
+        });
+      await ctx.answerCallbackQuery(`Set to ${tier}`);
+      const label = TIER_LABEL[tier] ?? tier;
+      const emoji = TIER_EMOJI[tier] ?? "";
+      await ctx.editMessageText(`✅ User ${userId} → ${emoji} ${label}`).catch(() => {});
+      if (tier !== "blocked") {
+        await bot.api
+          .sendMessage(
+            userId,
+            `✅ Your access was updated by the owner.\n\nNew tier: ${emoji} ${label}` +
+              (expiresAt ? `\nValid until: ${expiresAt.toDateString()}` : ""),
+            { reply_markup: new InlineKeyboard().text("🏠 Main Menu", "menu:main") },
+          )
+          .catch(() => {});
+      } else {
+        await bot.api.sendMessage(userId, "🚫 Your access has been blocked by the owner.").catch(() => {});
+      }
+    } catch (err) {
+      logger.error({ err, userId, tier }, "access:set_tier failed");
+      await ctx.answerCallbackQuery("Error");
+    }
+  });
+
+  bot.command("settier", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.reply("Owner only.");
+      return;
+    }
+    const parts = ((ctx.match as string | undefined) ?? "").trim().split(/\s+/).filter(Boolean);
+    const targetId = Number(parts[0]);
+    const tier = (parts[1] ?? "").toLowerCase();
+    if (!targetId || !["free", "premium", "vip", "blocked"].includes(tier)) {
+      await ctx.reply("Usage: /settier <telegram_id> <free|premium|vip|blocked>");
+      return;
+    }
+    const now = new Date();
+    const expiresAt =
+      tier === "premium" || tier === "vip" ? new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000) : null;
+    await db
+      .insert(accessTable)
+      .values({
+        userId: targetId,
+        tier,
+        isApproved: tier !== "blocked",
+        isPending: false,
+        approvedAt: tier !== "blocked" ? now : null,
+        approvedBy: ctx.from.id,
+        expiresAt,
+        blockedAt: tier === "blocked" ? now : null,
+        blockedReason: tier === "blocked" ? "owner-settier" : null,
+      })
+      .onConflictDoUpdate({
+        target: accessTable.userId,
+        set: {
+          tier,
+          isApproved: tier !== "blocked",
+          isPending: false,
+          approvedAt: tier !== "blocked" ? now : null,
+          approvedBy: ctx.from.id,
+          expiresAt,
+          blockedAt: tier === "blocked" ? now : null,
+          blockedReason: tier === "blocked" ? "owner-settier" : null,
+        },
+      });
+    await ctx.reply(`✅ ${targetId} → ${tier}`);
+    if (tier !== "blocked") {
+      await bot.api
+        .sendMessage(targetId, `✅ Your tier is now ${tier} (set by owner).`)
+        .catch(() => {});
+    }
   });
 
   bot.callbackQuery("acl:invites", async (ctx) => {
@@ -359,10 +502,10 @@ export function registerAccessHandlers(bot: MyBot): void {
       return;
     }
     await ctx.answerCallbackQuery();
-    const codes = await db.select().from(inviteCodesTable).orderBy(desc(inviteCodesTable.createdAt)).limit(20);
-    const lines = codes.map((c) => `${c.isActive ? "ON" : "OFF"} ${c.code} ${c.tier} (${c.usedCount}/${c.maxUses})`);
-    await ctx.editMessageText(`INVITE CODES\n\n${lines.length ? lines.join("\n") : "No codes yet."}`, {
-      reply_markup: new InlineKeyboard().text("Generate", "acl:invite:generate").text("Panel", "hex:access"),
+    const codes = await db.select().from(inviteCodesTable).orderBy(desc(inviteCodesTable.id)).limit(20);
+    const lines = codes.map((c) => `${c.isActive ? "✅" : "❌"} ${c.code} · ${c.tier} · ${c.usedCount ?? 0}/${c.maxUses ?? "∞"}`);
+    await ctx.editMessageText(`Invite codes\n\n${lines.length ? lines.join("\n") : "None."}`, {
+      reply_markup: accessPanelKeyboard(),
     }).catch(() => {});
   });
 
@@ -373,25 +516,34 @@ export function registerAccessHandlers(bot: MyBot): void {
     }
     await ctx.answerCallbackQuery();
     ctx.session.pendingAction = "acl:generate_invite";
-    await ctx.reply("Send: <tier> [maxUses] [note]\nExample: premium 5 launch promo");
+    await ctx.reply("Send: <tier> [maxUses] [note]\nExample: premium 5 partner batch");
   });
 }
 
 export async function processAccessInput(bot: MyBot, ctx: BotContext, action: string, text: string): Promise<void> {
-  const userId = ctx.from!.id;
-  const name = ctx.from!.first_name ?? "User";
-  if (action === "access:code") {
-    await handleInviteCode(bot, ctx, text.trim());
-    return;
-  }
+  const userId = ctx.from?.id;
+  if (!userId) return;
+
   if (action === "access:message") {
     try {
+      const name = ctx.from!.first_name ?? "User";
       await db.insert(accessTable).values({
-        userId, username: ctx.from!.username, firstName: name, tier: "free",
-        isApproved: false, isPending: true, requestMessage: text.slice(0, 300),
+        userId,
+        username: ctx.from!.username ?? null,
+        firstName: ctx.from!.first_name ?? null,
+        tier: "free",
+        isApproved: false,
+        isPending: true,
+        requestMessage: text.slice(0, 500),
       }).onConflictDoUpdate({
         target: accessTable.userId,
-        set: { isPending: true, requestMessage: text.slice(0, 300), username: ctx.from!.username, firstName: name },
+        set: {
+          isPending: true,
+          isApproved: false,
+          requestMessage: text.slice(0, 500),
+          username: ctx.from!.username ?? null,
+          firstName: ctx.from!.first_name ?? null,
+        },
       });
       await ctx.reply("Request submitted. You will be notified once reviewed.");
       const ownerId = Number(process.env["BOT_OWNER_ID"] ?? "0");
@@ -413,6 +565,10 @@ export async function processAccessInput(bot: MyBot, ctx: BotContext, action: st
       logger.error({ err }, "access input failed");
       await ctx.reply("Something went wrong. Please try again.");
     }
+    return;
+  }
+  if (action === "access:invite_code") {
+    await handleInviteCode(bot, ctx, text.trim());
     return;
   }
   if (action === "acl:generate_invite") {
