@@ -1,7 +1,7 @@
 /**
- * Auto-summarize recent GitHub commits after deploy and notify users.
- * Stores last announced SHA in bot_kv (not payment_settings — that table holds wallets).
- * Audience: short product note. Owner: full technical changelog.
+ * Auto-summarize recent GitHub commits after deploy.
+ * Owner only — customers never receive deploy/changelog spam.
+ * Stores last announced SHA in bot_kv.
  */
 import { pool } from "@workspace/db";
 import { logger } from "./logger";
@@ -132,27 +132,9 @@ function summarizeCommits(commits: GhCommit[]): { title: string; body: string; h
   return { title, body, headSha };
 }
 
-async function collectUserIds(): Promise<number[]> {
-  const ids = new Set<number>();
-  try {
-    const u = await pool.query(`SELECT id FROM users`);
-    for (const row of u.rows) ids.add(Number(row.id));
-  } catch {
-    /* optional */
-  }
-  try {
-    const a = await pool.query(
-      `SELECT user_id FROM access WHERE tier IS DISTINCT FROM 'blocked'`,
-    );
-    for (const row of a.rows) ids.add(Number(row.user_id));
-  } catch {
-    /* optional */
-  }
-  return [...ids];
-}
-
 /**
- * On startup/deploy: if there are new commits since last auto-announce, summarize and notify users.
+ * On startup/deploy: if there are new commits since last auto-announce,
+ * summarize and notify the OWNER only (never customers).
  */
 export async function runAutoUpdateAnnounce(bot: MyBot): Promise<void> {
   if (process.env.AUTO_UPDATES_DISABLED === "1" || process.env.AUTO_UPDATES_DISABLED === "true") {
@@ -201,39 +183,31 @@ export async function runAutoUpdateAnnounce(bot: MyBot): Promise<void> {
       /* announcements table optional */
     }
 
-    const audienceMsg =
-      `🆕 *Crescent update*\n━━━━━━━━━━━━━━━━━━\n\n` +
-      `We've shipped improvements to keep your experience smoother.\n` +
-      `Open the bot and tap *Menu* to explore.\n\n` +
-      `_Thanks for using Crescent._`;
-
+    const owners = ownerIdSet();
+    if (owners.size === 0) {
+      logger.warn("Auto-updates: no BOT_OWNER_ID configured — skip notify");
+    }
     const ownerMsg =
-      `🛠 *OWNER UPDATE*\n━━━━━━━━━━━━━━━━━━\n\n` +
+      `🛠 OWNER UPDATE\n━━━━━━━━━━━━━━━━━━\n\n` +
       `${title}\n\n` +
       `${body}\n\n` +
-      `_Internal — not shown to customers._`;
+      `_Internal only — customers are not notified._`;
 
-    const owners = ownerIdSet();
-    const userIds = await collectUserIds();
     let sent = 0;
     let failed = 0;
-    for (const uid of userIds) {
-      const msg = owners.has(uid) ? ownerMsg : audienceMsg;
+    for (const uid of owners) {
       try {
-        await bot.api.sendMessage(uid, msg, { parse_mode: "Markdown" }).catch(async () => {
-          await bot.api.sendMessage(uid, msg.replace(/[*_`]/g, ""));
-        });
+        await bot.api.sendMessage(uid, ownerMsg);
         sent++;
       } catch {
         failed++;
       }
-      if ((sent + failed) % 20 === 0) await new Promise((r) => setTimeout(r, 800));
     }
 
     await setSetting(SETTINGS_KEY, headSha);
     logger.info(
       { head: headSha.slice(0, 7), commits: fresh.length, sent, failed },
-      "Auto-updates: announced new commits",
+      "Auto-updates: announced to owner only",
     );
   } catch (err) {
     logger.warn({ err }, "Auto-updates announce skipped");
