@@ -12,27 +12,58 @@ import { processHexInput } from "./hex";
 import { logger } from "../../lib/logger";
 import { isOwner } from "../helpers";
 
-export function mainMenuKeyboard(userId?: number): InlineKeyboard {
-  const kb = new InlineKeyboard()
-    .text("🛍️ Shop", "cardshop:main")
-    .text("💳 Card Tools", "menu:cards")
-    .row()
-    .text("📥 Social Tools", "menu:social")
-    .text("📅 Meetings", "menu:meetings")
-    .row();
+export async function mainMenuKeyboard(userId?: number): Promise<InlineKeyboard> {
+  const kb = new InlineKeyboard();
+  const owner = !!(userId && isOwner(userId));
 
-  kb.text("🤖 Crescent AI", "menu:hexagon")
-    .text("📈 Trading", "menu:trading")
-    .row()
-    .text("📰 Forex News", "menu:fxnews")
-    .text("💳 Plans", "sub:panel")
-    .row();
+  let protocols: string[] = [];
+  if (userId && !owner) {
+    try {
+      const { getUserProtocols } = await import("./protocols");
+      protocols = await getUserProtocols(userId);
+    } catch {
+      protocols = [];
+    }
+  }
 
-  if (userId && isOwner(userId)) {
+  const show = (key: string) => owner || protocols.includes(key);
+
+  if (!owner && protocols.length === 0) {
+    kb.text("📋 Set protocols", "proto:panel")
+      .row()
+      .text("💳 Plans", "sub:panel")
+      .text("❓ Help", "menu:help");
+    return kb;
+  }
+
+  const row1: Array<[string, string]> = [];
+  if (show("shop")) row1.push(["🛍️ Shop", "cardshop:main"]);
+  if (show("cards")) row1.push(["💳 Card Tools", "menu:cards"]);
+  if (row1.length === 1) kb.text(row1[0]![0], row1[0]![1]).row();
+  else if (row1.length === 2) kb.text(row1[0]![0], row1[0]![1]).text(row1[1]![0], row1[1]![1]).row();
+
+  const row2: Array<[string, string]> = [];
+  if (show("social")) row2.push(["📥 Social Tools", "menu:social"]);
+  if (show("meetings")) row2.push(["📅 Meetings", "menu:meetings"]);
+  if (row2.length === 1) kb.text(row2[0]![0], row2[0]![1]).row();
+  else if (row2.length === 2) kb.text(row2[0]![0], row2[0]![1]).text(row2[1]![0], row2[1]![1]).row();
+
+  const row3: Array<[string, string]> = [];
+  if (show("crescent")) row3.push(["🤖 Crescent AI", "menu:hexagon"]);
+  if (show("trading")) row3.push(["📈 Trading", "menu:trading"]);
+  if (row3.length === 1) kb.text(row3[0]![0], row3[0]![1]).row();
+  else if (row3.length === 2) kb.text(row3[0]![0], row3[0]![1]).text(row3[1]![0], row3[1]![1]).row();
+
+  if (show("forex")) kb.text("📰 Forex News", "menu:fxnews");
+  kb.text("💳 Plans", "sub:panel").row();
+
+  if (owner) {
     kb.text("🔮 Owner Panel", "hex:main")
       .row()
       .text("🗄️ Bank Logs", "dblogs:main")
       .row();
+  } else {
+    kb.text("📋 Protocols", "proto:panel").row();
   }
 
   kb.text("❓ Help", "menu:help");
@@ -77,7 +108,7 @@ export async function sendMainMenu(ctx: BotContext): Promise<void> {
     `🌙 *Crescent*\n` +
     `━━━━━━━━━━━━━━━━━━\n\n` +
     `*God of Credentials* — select a service:`;
-  const kb = mainMenuKeyboard(ctx.from?.id);
+  const kb = await mainMenuKeyboard(ctx.from?.id);
   try {
     if (ctx.callbackQuery) {
       await ctx.editMessageText(text, { parse_mode: "Markdown", reply_markup: kb });
@@ -148,6 +179,11 @@ export function registerMenuHandlers(bot: MyBot): void {
       return;
     }
 
+    if (action === "proto:describe") {
+      const { processProtocolDescribe } = await import("./protocols");
+      await processProtocolDescribe(ctx, text);
+      return;
+    }
     if (action?.startsWith("access:")) {
       await processAccessInput(bot, ctx, action, text);
       ctx.session.pendingAction = undefined;
@@ -197,7 +233,6 @@ export function registerMenuHandlers(bot: MyBot): void {
     }
 
     if (ctx.session.crescentMode || action === "hexagon:input" || action === "hexagon:imagine") {
-      // Commands must never be answered by the AI model
       if ((text ?? "").trim().startsWith("/")) {
         return next();
       }
@@ -269,12 +304,28 @@ export function registerMenuHandlers(bot: MyBot): void {
 
   bot.callbackQuery("menu:fxnews", async (ctx) => {
     await ctx.answerCallbackQuery();
+    if (ctx.from && !isOwner(ctx.from.id)) {
+      const { getUserProtocols } = await import("./protocols");
+      const p = await getUserProtocols(ctx.from.id);
+      if (!p.includes("forex") && !p.includes("trading")) {
+        await ctx.reply("Forex is not in your protocols. Open 📋 Protocols to enable it.");
+        return;
+      }
+    }
     const { openForexNews } = await import("./forex-news");
     await openForexNews(ctx);
   });
 
   bot.callbackQuery("menu:trading", async (ctx) => {
     await ctx.answerCallbackQuery();
+    if (ctx.from && !isOwner(ctx.from.id)) {
+      const { getUserProtocols } = await import("./protocols");
+      const p = await getUserProtocols(ctx.from.id);
+      if (!p.includes("trading") && !p.includes("forex")) {
+        await ctx.reply("Trading is not in your protocols. Open 📋 Protocols to enable it.");
+        return;
+      }
+    }
     const { openTradingPanel } = await import("./trading");
     await openTradingPanel(ctx);
   });
@@ -285,13 +336,11 @@ export function registerMenuHandlers(bot: MyBot): void {
       `❓ *HELP*\n━━━━━━━━━━━━━━━━━━\n\n` +
       `/start — Welcome\n` +
       `/menu — Main menu\n` +
+      `/protocols — Choose your categories\n` +
       `/shop · /buy — open Shop\n` +
       `/crescent — Crescent AI\n` +
-      `/briefing — Daily briefing\n` +
-      `/imagine — Image generation\n` +
       `/plans — Subscription plans\n` +
       `/trading — Trading desk\n` +
-      `/sessions — Your session alerts\n` +
       `/fxnews — Forex economic calendar\n` +
       `/exit — Leave Crescent chat\n` +
       `/id — Your Telegram ID`;
