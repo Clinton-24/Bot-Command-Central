@@ -1,12 +1,25 @@
 /**
  * Auto-summarize recent GitHub commits after deploy and notify users.
  * Stores last announced SHA in bot_kv (not payment_settings — that table holds wallets).
+ * Audience: short product note. Owner: full technical changelog.
  */
 import { pool } from "@workspace/db";
 import { logger } from "./logger";
 import type { MyBot } from "../bot/index";
 
 const SETTINGS_KEY = "auto_updates_last_sha";
+
+function ownerIdSet(): Set<number> {
+  const raw = [process.env.BOT_OWNER_ID, process.env.BOT_OWNER_IDS, process.env.OWNER_ID]
+    .filter(Boolean)
+    .join(",");
+  const s = new Set<number>();
+  for (const part of raw.split(/[,\s]+/)) {
+    const n = Number(part.trim());
+    if (Number.isFinite(n) && n) s.add(n);
+  }
+  return s;
+}
 
 function repoSlug(): string {
   return (
@@ -157,7 +170,6 @@ export async function runAutoUpdateAnnounce(bot: MyBot): Promise<void> {
     const head = commits[0]!.sha;
     const last = await getSetting(SETTINGS_KEY);
 
-    // First run: only seed the tip SHA so we don't spam full history
     if (!last) {
       await setSetting(SETTINGS_KEY, head);
       logger.info({ head: head.slice(0, 7) }, "Auto-updates: seeded last SHA (no broadcast)");
@@ -189,17 +201,28 @@ export async function runAutoUpdateAnnounce(bot: MyBot): Promise<void> {
       /* announcements table optional */
     }
 
-    const plain =
-      `🆕 CRESCENT UPDATE\n━━━━━━━━━━━━━━━━━━\n\n` +
-      `${title}\n\n` +
-      `${body}`;
+    const audienceMsg =
+      `🆕 *Crescent update*\n━━━━━━━━━━━━━━━━━━\n\n` +
+      `We've shipped improvements to keep your experience smoother.\n` +
+      `Open the bot and tap *Menu* to explore.\n\n` +
+      `_Thanks for using Crescent._`;
 
+    const ownerMsg =
+      `🛠 *OWNER UPDATE*\n━━━━━━━━━━━━━━━━━━\n\n` +
+      `${title}\n\n` +
+      `${body}\n\n` +
+      `_Internal — not shown to customers._`;
+
+    const owners = ownerIdSet();
     const userIds = await collectUserIds();
     let sent = 0;
     let failed = 0;
     for (const uid of userIds) {
+      const msg = owners.has(uid) ? ownerMsg : audienceMsg;
       try {
-        await bot.api.sendMessage(uid, plain);
+        await bot.api.sendMessage(uid, msg, { parse_mode: "Markdown" }).catch(async () => {
+          await bot.api.sendMessage(uid, msg.replace(/[*_`]/g, ""));
+        });
         sent++;
       } catch {
         failed++;
