@@ -728,6 +728,11 @@ export async function processAccessInput(bot: MyBot, ctx: BotContext, action: st
   if (action === "access:message") {
     try {
       const name = ctx.from!.first_name ?? "User";
+
+      // Auto-detect which categories this user needs from their stated reason
+      const { detectProtocolsFromText, setUserProtocols, PROTOCOL_META } = await import("./protocols");
+      const detected = detectProtocolsFromText(text);
+
       await db.insert(accessTable).values({
         userId,
         username: ctx.from!.username ?? null,
@@ -746,12 +751,25 @@ export async function processAccessInput(bot: MyBot, ctx: BotContext, action: st
           firstName: ctx.from!.first_name ?? null,
         },
       });
-      await ctx.reply("Request submitted. You will be notified once reviewed.");
+
+      // Save detected categories now so the moment they're approved, their menu is ready
+      if (detected.length) {
+        await setUserProtocols(userId, detected).catch(() => {});
+      }
+
+      const detectedLine = detected.length
+        ? `Detected categories: ${detected.map((k) => PROTOCOL_META[k].label).join(", ")}`
+        : "Could not detect a category — owner can set one after approval.";
+
+      await ctx.reply(`Request submitted. ${detectedLine}\nYou will be notified once reviewed.`);
       const ownerId = Number(process.env["BOT_OWNER_ID"] ?? "0");
       if (ownerId) {
+        const catLine = detected.length
+          ? `Categories: ${detected.map((k) => PROTOCOL_META[k].label).join(", ")}`
+          : "Categories: none detected";
         await bot.api.sendMessage(
           ownerId,
-          `NEW ACCESS REQUEST\n${name}${ctx.from!.username ? ` (@${ctx.from!.username})` : ""}\nID: ${userId}\n"${text.slice(0, 200)}"`,
+          `NEW ACCESS REQUEST\n${name}${ctx.from!.username ? ` (@${ctx.from!.username})` : ""}\nID: ${userId}\n"${text.slice(0, 200)}"\n${catLine}`,
           {
             reply_markup: new InlineKeyboard()
               .text("Approve Free", `access:approve:${userId}:free`)
