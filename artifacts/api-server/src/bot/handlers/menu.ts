@@ -29,7 +29,7 @@ export async function mainMenuKeyboard(userId?: number): Promise<InlineKeyboard>
   const show = (key: string) => owner || protocols.includes(key);
 
   if (!owner && protocols.length === 0) {
-    kb.text("📋 Set protocols", "proto:panel")
+    kb.text("🛍️ Shop", "cardshop:main")
       .row()
       .text("💳 Plans", "sub:panel")
       .text("❓ Help", "menu:help");
@@ -62,8 +62,6 @@ export async function mainMenuKeyboard(userId?: number): Promise<InlineKeyboard>
       .row()
       .text("🗄️ Bank Logs", "dblogs:main")
       .row();
-  } else {
-    kb.text("📋 Protocols", "proto:panel").row();
   }
 
   kb.text("❓ Help", "menu:help");
