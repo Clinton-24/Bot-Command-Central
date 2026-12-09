@@ -1,15 +1,22 @@
 /**
  * VIX Fear / Greed market regime monitor
  *
- * - Polls on an interval (default 15 min) with sequential Yahoo fetches + retry
- * - Alerts immediately on mode change, VIX band cross, or impulsive moves
- * - Daily summary at 08:00 Africa/Nairobi for owner + approved premium/VIP
- * - Skips sends when quote data is incomplete (no blank-hyphen spam)
+ * - REST poll (sequential Yahoo + Stooq) for VIX / SPX / DXY / etc.
+ * - WebSocket live cache (Binance BTC, optional Finnhub gold/FX) merged into snapshots
+ * - Immediate alerts on mode change, VIX band cross, REST impulse, or WS impulse
+ * - Daily summary 08:00 Africa/Nairobi → owner + premium/VIP (valid data only)
  */
-import { eq, and, or, inArray } from "drizzle-orm";
+import { eq, and, or } from "drizzle-orm";
 import { db, accessTable } from "@workspace/db";
 import type { MyBot } from "../index";
 import { logger } from "../../lib/logger";
+import {
+  startMarketStreams,
+  mergeLiveIntoQuotes,
+  getLiveQuotes,
+  marketStreamStatus,
+  type ImpulseEvent,
+} from "./market-stream";
 
 type Mode =
   | "CASH_PANIC"
@@ -35,6 +42,7 @@ type Snapshot = {
   mode: Mode;
   valid: boolean;
   missing: string[];
+  liveSources: string[];
 };
 
 const SYMBOLS: Array<{ yahoo: string; key: string; label: string }> = [
@@ -46,7 +54,6 @@ const SYMBOLS: Array<{ yahoo: string; key: string; label: string }> = [
   { yahoo: "USDJPY=X", key: "USDJPY", label: "USDJPY" },
 ];
 
-/** Required for a "valid" snapshot used in daily / impulsive sends */
 const CORE_KEYS = ["VIX", "SPX", "GOLD"] as const;
 
 let lastMode: Mode | null = null;
@@ -54,9 +61,12 @@ let lastVixBucket: "lt15" | "15_20" | "20_25" | "gt25" | null = null;
 let lastVixPrice: number | null = null;
 let lastQuotes: Record<string, Quote> = {};
 let lastDailySummaryKey = "";
+let lastFearGreed: { value: number | null; source: string } = { value: null, source: "none" };
 let timer: NodeJS.Timeout | null = null;
 let dailyTimer: NodeJS.Timeout | null = null;
 let pollInFlight = false;
+let botRef: MyBot | null = null;
+let lastWsImpulseAlertAt = 0;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -152,7 +162,6 @@ async function fetchYahooQuoteOnce(
   return { price, changePct24h };
 }
 
-/** Sequential + retry + host fallback to avoid Yahoo 429 bursts */
 async function fetchYahooQuote(
   symbol: string,
 ): Promise<{ price: number; changePct24h: number | null }> {
@@ -172,21 +181,19 @@ async function fetchYahooQuote(
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
-/** Stooq fallback (CSV) — maps our keys to stooq symbols */
 const STOOQ_MAP: Record<string, string> = {
   "^VIX": "^vix",
   "^GSPC": "^spx",
   "GC=F": "gc.f",
   "DX-Y.NYB": "dx.f",
   "BTC-USD": "btc.v",
-  "USDJPY=X": "jpyusd", // inverted later if needed — skip if awkward
 };
 
 async function fetchStooqQuote(
   yahooSymbol: string,
 ): Promise<{ price: number; changePct24h: number | null } | null> {
   const stooq = STOOQ_MAP[yahooSymbol];
-  if (!stooq || yahooSymbol === "USDJPY=X") return null;
+  if (!stooq) return null;
   try {
     const url = `https://stooq.com/q/l/?s=${encodeURIComponent(stooq)}&f=sd2t2ohlcv&h&e=csv`;
     const res = await fetch(url, {
@@ -198,14 +205,11 @@ async function fetchStooqQuote(
     const lines = text.trim().split(/\r?\n/);
     if (lines.length < 2) return null;
     const cols = lines[1]!.split(",");
-    // Symbol,Date,Time,Open,High,Low,Close,Volume
     const close = Number(cols[6]);
     const open = Number(cols[3]);
     if (!Number.isFinite(close) || close <= 0) return null;
     let changePct24h: number | null = null;
-    if (Number.isFinite(open) && open > 0) {
-      changePct24h = ((close - open) / open) * 100;
-    }
+    if (Number.isFinite(open) && open > 0) changePct24h = ((close - open) / open) * 100;
     return { price: close, changePct24h };
   } catch {
     return null;
@@ -214,8 +218,18 @@ async function fetchStooqQuote(
 
 async function fetchAllQuotes(): Promise<Record<string, Quote>> {
   const out: Record<string, Quote> = {};
-  // Sequential — never Promise.all against Yahoo
   for (const s of SYMBOLS) {
+    // Prefer live WS for BTC / GOLD / USDJPY when fresh
+    const live = getLiveQuotes()[s.key];
+    if (live && Date.now() - live.updatedAt < 90_000) {
+      out[s.key] = {
+        symbol: s.yahoo,
+        label: s.label,
+        price: live.price,
+        changePct24h: live.changePct24h,
+      };
+      continue;
+    }
     try {
       const q = await fetchYahooQuote(s.yahoo);
       out[s.key] = { symbol: s.yahoo, label: s.label, price: q.price, changePct24h: q.changePct24h };
@@ -230,14 +244,13 @@ async function fetchAllQuotes(): Promise<Record<string, Quote>> {
           price: fb.price,
           changePct24h: fb.changePct24h,
         };
-        logger.info({ symbol: s.yahoo, price: fb.price }, "Stooq fallback ok");
       } else {
         logger.warn({ symbol: s.yahoo }, "VIX monitor quote failed (all sources)");
       }
       await sleep(500);
     }
   }
-  return out;
+  return mergeLiveIntoQuotes(out);
 }
 
 async function fetchCnnFearGreed(): Promise<number | null> {
@@ -249,10 +262,7 @@ async function fetchCnnFearGreed(): Promise<number | null> {
     try {
       const res = await fetch(url, {
         signal: AbortSignal.timeout(10_000),
-        headers: {
-          "User-Agent": YAHOO_HEADERS["User-Agent"]!,
-          Accept: "application/json",
-        },
+        headers: { "User-Agent": YAHOO_HEADERS["User-Agent"]!, Accept: "application/json" },
       });
       if (!res.ok) continue;
       const data = (await res.json()) as Record<string, unknown>;
@@ -290,14 +300,7 @@ function deriveMode(vix: number | null, fg: number | null, quotes: Record<string
   const goldCh = quotes.GOLD?.changePct24h;
   const spxCh = quotes.SPX?.changePct24h;
 
-  if (
-    vix != null &&
-    vix > 25 &&
-    goldCh != null &&
-    goldCh < 0 &&
-    spxCh != null &&
-    spxCh < 0
-  ) {
+  if (vix != null && vix > 25 && goldCh != null && goldCh < 0 && spxCh != null && spxCh < 0) {
     return "CASH_PANIC";
   }
 
@@ -333,11 +336,6 @@ function modeAdvice(mode: Mode): string {
   }
 }
 
-function quoteLine(q: Quote | undefined, priceDigits: number): string {
-  if (!q || !Number.isFinite(q.price)) return null as unknown as string;
-  return `• ${q.label} ${num(q.price, priceDigits)} (${pct(q.changePct24h)})`;
-}
-
 function formatSnapshot(s: Snapshot, title: string): string {
   const q = s.quotes;
   const body: string[] = [
@@ -362,8 +360,11 @@ function formatSnapshot(s: Snapshot, title: string): string {
       body.push(`• ${qq.label} ${num(qq.price, d)} (${pct(qq.changePct24h)})`);
     }
   }
-  if (s.missing.length) {
+  if (s.liveSources.length) {
     body.push(``);
+    body.push(`_Live WS: ${s.liveSources.join(", ")}_`);
+  }
+  if (s.missing.length) {
     body.push(`_Missing: ${s.missing.join(", ")}_`);
   }
   body.push(``);
@@ -388,13 +389,18 @@ async function buildSnapshot(): Promise<Snapshot> {
       fearGreedSource = "VIX-only";
     }
   }
+  lastFearGreed = { value: fearGreed, source: fearGreedSource };
 
   const missing = SYMBOLS.filter((s) => !quotes[s.key]?.price).map((s) => s.key);
   const coreOk = CORE_KEYS.every((k) => quotes[k]?.price != null && Number.isFinite(quotes[k]!.price));
-  // Valid if we have VIX at minimum (or F&G + SPX) so regime is not pure noise
   const valid =
-    (vix != null && Number.isFinite(vix)) ||
-    (fearGreed != null && quotes.SPX?.price != null);
+    ((vix != null && Number.isFinite(vix)) || (fearGreed != null && quotes.SPX?.price != null)) &&
+    (coreOk || (vix != null && quotes.SPX?.price != null));
+
+  const live = getLiveQuotes();
+  const liveSources = Object.values(live)
+    .filter((l) => Date.now() - l.updatedAt < 120_000)
+    .map((l) => `${l.key}@${l.source}`);
 
   const mode = deriveMode(vix, fearGreed, quotes);
   return {
@@ -404,12 +410,42 @@ async function buildSnapshot(): Promise<Snapshot> {
     fearGreed,
     fearGreedSource,
     mode,
-    valid: valid && (coreOk || (vix != null && quotes.SPX?.price != null)),
+    valid,
     missing,
+    liveSources,
   };
 }
 
-/** Impulsive move: large absolute / relative jumps since last good poll */
+/** Snapshot from live cache + last known REST without full Yahoo pass (for WS impulses) */
+function snapshotFromLive(impulse: ImpulseEvent): Snapshot | null {
+  const quotes: Record<string, Quote> = { ...lastQuotes };
+  const live = getLiveQuotes();
+  for (const [key, l] of Object.entries(live)) {
+    if (Date.now() - l.updatedAt > 120_000) continue;
+    quotes[key] = {
+      symbol: key,
+      label: l.label,
+      price: l.price,
+      changePct24h: l.changePct24h,
+    };
+  }
+  const vix = quotes.VIX?.price ?? lastVixPrice;
+  if (vix == null && !quotes.BTC && !quotes.GOLD) return null;
+  const mode = deriveMode(vix, lastFearGreed.value, quotes);
+  const missing = SYMBOLS.filter((s) => !quotes[s.key]?.price).map((s) => s.key);
+  return {
+    at: new Date(),
+    quotes,
+    vix,
+    fearGreed: lastFearGreed.value,
+    fearGreedSource: lastFearGreed.source,
+    mode,
+    valid: true,
+    missing,
+    liveSources: [`${impulse.key}@${impulse.source}`],
+  };
+}
+
 function detectImpulse(snap: Snapshot): string | null {
   const reasons: string[] = [];
   if (snap.vix != null && lastVixPrice != null) {
@@ -421,7 +457,6 @@ function detectImpulse(snap: Snapshot): string | null {
   }
   for (const key of ["SPX", "GOLD", "BTC"] as const) {
     const now = snap.quotes[key]?.changePct24h;
-    const prev = lastQuotes[key]?.changePct24h;
     const priceNow = snap.quotes[key]?.price;
     const pricePrev = lastQuotes[key]?.price;
     if (priceNow != null && pricePrev != null && pricePrev > 0) {
@@ -431,13 +466,9 @@ function detectImpulse(snap: Snapshot): string | null {
         reasons.push(`${key} ${move > 0 ? "+" : ""}${move.toFixed(2)}% vs last poll`);
       }
     }
-    // also flag extreme day change
     if (now != null && Math.abs(now) >= (key === "BTC" ? 4 : 1.5)) {
-      if (!reasons.some((r) => r.startsWith(key))) {
-        reasons.push(`${key} day ${pct(now)}`);
-      }
+      if (!reasons.some((r) => r.startsWith(key))) reasons.push(`${key} day ${pct(now)}`);
     }
-    void prev;
   }
   return reasons.length ? reasons.join("; ") : null;
 }
@@ -466,15 +497,6 @@ async function sendMarkdown(bot: MyBot, chatId: number, text: string): Promise<v
   });
 }
 
-async function sendOwner(bot: MyBot, text: string): Promise<void> {
-  const chatId = ownerChatId();
-  if (!chatId) {
-    logger.warn("VIX monitor: no BOT_OWNER_ID — skip owner send");
-    return;
-  }
-  await sendMarkdown(bot, chatId, text);
-}
-
 async function sendPremiumAndOwner(bot: MyBot, text: string, includeOwner = true): Promise<void> {
   const ids = new Set<number>();
   if (includeOwner) {
@@ -489,6 +511,27 @@ async function sendPremiumAndOwner(bot: MyBot, text: string, includeOwner = true
   logger.info({ recipients: ids.size }, "VIX broadcast done");
 }
 
+async function onWsImpulse(ev: ImpulseEvent): Promise<void> {
+  const bot = botRef;
+  if (!bot) return;
+  const now = Date.now();
+  if (now - lastWsImpulseAlertAt < 90_000) return; // global debounce
+  lastWsImpulseAlertAt = now;
+
+  const snap = snapshotFromLive(ev);
+  if (!snap) return;
+
+  const title = `⚡ LIVE IMPULSE · ${ev.label} ${ev.movePct > 0 ? "+" : ""}${ev.movePct.toFixed(2)}% / ${ev.windowSec}s`;
+  await sendPremiumAndOwner(bot, formatSnapshot(snap, title));
+  logger.info({ ev }, "WS impulse alert sent");
+
+  // soft-update anchors
+  if (snap.vix != null) lastVixPrice = snap.vix;
+  lastQuotes = { ...lastQuotes, ...snap.quotes };
+  lastMode = snap.mode;
+  lastVixBucket = vixBucket(snap.vix);
+}
+
 async function pollOnce(bot: MyBot, force = false): Promise<void> {
   if (pollInFlight) return;
   pollInFlight = true;
@@ -500,7 +543,6 @@ async function pollOnce(bot: MyBot, force = false): Promise<void> {
         { missing: snap.missing, vix: snap.vix, mode: snap.mode },
         "VIX poll skipped send — incomplete data",
       );
-      // still update soft state if we have anything
       if (snap.vix != null) lastVixPrice = snap.vix;
       if (Object.keys(snap.quotes).length) lastQuotes = { ...lastQuotes, ...snap.quotes };
       return;
@@ -511,13 +553,7 @@ async function pollOnce(bot: MyBot, force = false): Promise<void> {
     const vixCrossed =
       lastVixBucket != null &&
       bucket != null &&
-      lastVixBucket !== bucket &&
-      (bucket === "20_25" ||
-        bucket === "gt25" ||
-        lastVixBucket === "20_25" ||
-        lastVixBucket === "gt25" ||
-        bucket === "lt15" ||
-        lastVixBucket === "lt15");
+      lastVixBucket !== bucket;
 
     const impulse = detectImpulse(snap);
     const shouldAlert =
@@ -534,12 +570,14 @@ async function pollOnce(bot: MyBot, force = false): Promise<void> {
               : impulse
                 ? `Impulse: ${impulse}`
                 : "Update";
-      const title = impulse && !modeChanged && !vixCrossed ? `IMPULSE ALERT · ${reason}` : `MARKET REGIME · ${reason}`;
-      // Impulsive / mode / band → owner + premium immediately
+      const title =
+        impulse && !modeChanged && !vixCrossed
+          ? `IMPULSE ALERT · ${reason}`
+          : `MARKET REGIME · ${reason}`;
       await sendPremiumAndOwner(bot, formatSnapshot(snap, title));
       logger.info({ mode: snap.mode, vix: snap.vix, fg: snap.fearGreed, reason }, "VIX alert sent");
     } else {
-      logger.info({ mode: snap.mode, vix: snap.vix }, "VIX poll — no alert");
+      logger.info({ mode: snap.mode, vix: snap.vix, live: snap.liveSources }, "VIX poll — no alert");
     }
 
     lastMode = snap.mode;
@@ -575,7 +613,6 @@ function nairobiParts(d = new Date()): { y: number; m: number; day: number; h: n
 
 async function maybeDailySummary(bot: MyBot): Promise<void> {
   const p = nairobiParts();
-  // 08:00–08:14 EAT window (poll may land off exact minute)
   if (p.h !== 8) return;
   const key = `${p.y}-${p.m}-${p.day}`;
   if (key === lastDailySummaryKey) return;
@@ -590,11 +627,7 @@ async function maybeDailySummary(bot: MyBot): Promise<void> {
     lastVixBucket = vixBucket(snap.vix);
     if (snap.vix != null) lastVixPrice = snap.vix;
     lastQuotes = { ...snap.quotes };
-    await sendPremiumAndOwner(
-      bot,
-      formatSnapshot(snap, "DAILY MARKET SUMMARY · 08:00 EAT"),
-      true,
-    );
+    await sendPremiumAndOwner(bot, formatSnapshot(snap, "DAILY MARKET SUMMARY · 08:00 EAT"), true);
     logger.info({ key, mode: snap.mode, vix: snap.vix }, "VIX daily summary sent (premium + owner)");
   } catch (err) {
     logger.error({ err }, "VIX daily summary failed");
@@ -620,16 +653,20 @@ export function startVixFearGreedMonitor(bot: MyBot): void {
     return;
   }
   if (timer) return;
+  botRef = bot;
 
-  // Default 15 min — still sequential per symbol so less 429 than parallel 30m bursts
+  // Real-time WebSocket streams (BTC always; gold/FX if FINNHUB_API_KEY)
+  startMarketStreams((ev) => {
+    void onWsImpulse(ev);
+  });
+
   const everyMs = Math.max(
     5 * 60_000,
     Number(process.env.VIX_POLL_MS ?? 15 * 60_000) || 15 * 60_000,
   );
 
-  // First poll after boot (give DB/webhook time)
   setTimeout(() => {
-    void pollOnce(bot, false); // don't force alert on boot if data weak
+    void pollOnce(bot, false);
   }, 45_000);
 
   timer = setInterval(() => {
@@ -646,10 +683,9 @@ export function startVixFearGreedMonitor(bot: MyBot): void {
   };
   scheduleDaily();
 
-  logger.info({ everyMs }, "VIX Fear/Greed monitor started");
+  logger.info({ everyMs, ws: marketStreamStatus() }, "VIX Fear/Greed monitor started");
 }
 
-/** Manual: /vix — owner always; premium/VIP get a read-only snapshot */
 export function registerVixMonitorHandlers(bot: MyBot): void {
   bot.command("vix", async (ctx) => {
     const uid = ctx.from?.id;
@@ -661,9 +697,7 @@ export function registerVixMonitorHandlers(bot: MyBot): void {
       try {
         const [rec] = await db.select().from(accessTable).where(eq(accessTable.userId, uid));
         allowed =
-          !!rec &&
-          rec.isApproved &&
-          (rec.tier === "premium" || rec.tier === "vip");
+          !!rec && rec.isApproved && (rec.tier === "premium" || rec.tier === "vip");
       } catch {
         allowed = false;
       }
@@ -672,7 +706,7 @@ export function registerVixMonitorHandlers(bot: MyBot): void {
       await ctx.reply("VIX monitor is for Premium / VIP (or owner). Use /plans.");
       return;
     }
-    await ctx.reply("Fetching VIX / Fear & Greed…");
+    await ctx.reply("Fetching VIX / Fear & Greed (incl. live WS)…");
     try {
       const snap = await buildSnapshot();
       if (!snap.valid) {
@@ -685,7 +719,9 @@ export function registerVixMonitorHandlers(bot: MyBot): void {
       lastVixBucket = vixBucket(snap.vix);
       if (snap.vix != null) lastVixPrice = snap.vix;
       lastQuotes = { ...snap.quotes };
-      await ctx.reply(formatSnapshot(snap, "MARKET REGIME · manual"), {
+      const st = marketStreamStatus();
+      const extra = `\n_WS binance=${st.binance ? "on" : "off"} finnhub=${st.finnhub ? "on" : "off"}_`;
+      await ctx.reply(formatSnapshot(snap, "MARKET REGIME · manual") + extra, {
         parse_mode: "Markdown",
       });
     } catch (err) {
