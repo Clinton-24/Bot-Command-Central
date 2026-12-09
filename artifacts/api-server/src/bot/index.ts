@@ -29,6 +29,10 @@ import { startTradingAlertScheduler } from "./handlers/trading-sessions";
 import { registerForexNewsHandlers, startForexNewsDailyScheduler } from "./handlers/forex-news";
 import { registerVixMonitorHandlers, startVixFearGreedMonitor } from "./handlers/vix-monitor";
 import { registerXauBiasHandlers, startXauBiasScheduler } from "./handlers/xau-bias";
+import {
+  registerCustomerUpdateHandlers,
+  scheduleCustomerUpdateBroadcast,
+} from "./handlers/customer-updates";
 import { killSwitchMiddleware, registerKillHandlers, getKillStatus } from "./handlers/kill";
 import { activityAlertMiddleware, registerActivityCommands } from "./handlers/activity";
 import { createPgSessionStorage } from "../lib/session-store";
@@ -149,6 +153,7 @@ export function createBot(): MyBot {
   registerForexNewsHandlers(bot);
   registerVixMonitorHandlers(bot);
   registerXauBiasHandlers(bot);
+  registerCustomerUpdateHandlers(bot);
   registerSubscriptionHandlers(bot);
   startPaymentAutoConfirm(bot);
   registerAIAgentHandlers(bot);
@@ -161,6 +166,7 @@ export function createBot(): MyBot {
   startForexNewsDailyScheduler(bot);
   startVixFearGreedMonitor(bot);
   startXauBiasScheduler(bot);
+  scheduleCustomerUpdateBroadcast(bot);
 
   bot.catch((err) => {
     const e = err.error as { error_code?: number; description?: string } | Error;
