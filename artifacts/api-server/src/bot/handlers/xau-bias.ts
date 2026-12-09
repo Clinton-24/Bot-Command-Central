@@ -1,7 +1,6 @@
 /**
  * Telegram surface for XAUUSD multi-confluence bias engine
- * Commands: /bias, /setgex
- * Scheduled scan: high-confluence (3+/4) alerts with cooldown
+ * /bias · /setgex · scheduled 3+/4 alerts (deduped)
  */
 import type { MyBot } from "../index";
 import type { BotContext } from "../context";
@@ -61,9 +60,8 @@ async function premiumAndOwnerIds(): Promise<number[]> {
 }
 
 function alertDedupeKey(r: ConfluenceResult): string {
-  // Bucket price to ~$2 to avoid spam on same setup
   const px = Math.round(r.price / 2) * 2;
-  return `${r.bias}:${r.score}:${px}:${r.choch ?? "-"}`;
+  return `${r.bias}:${r.score}:${px}:${r.choch ?? "-"}:${r.chochTf}`;
 }
 
 async function broadcast(bot: MyBot, text: string): Promise<void> {
@@ -91,10 +89,7 @@ async function runScheduledScan(bot: MyBot): Promise<void> {
     }
     lastAlertKey = key;
     lastAlertAt = now;
-    const msg =
-      `🚨 *XAUUSD HIGH CONFLUENCE*\n` +
-      formatConfluenceMessage(r).replace("🥇 *XAUUSD BIAS ENGINE*\n━━━━━━━━━━━━━━━━━━\n\n", "");
-    await broadcast(bot, msg);
+    await broadcast(bot, `🚨 *HIGH CONFLUENCE SETUP*\n\n` + formatConfluenceMessage(r));
     logger.info({ key, score: r.score, bias: r.bias }, "XAU bias alert sent");
   } catch (err) {
     logger.error({ err }, "XAU bias scheduled scan failed");
@@ -111,7 +106,6 @@ export function startXauBiasScheduler(bot: MyBot): void {
     5 * 60_000,
     Number(process.env.XAU_BIAS_POLL_MS ?? 15 * 60_000) || 15 * 60_000,
   );
-  // First scan after boot
   setTimeout(() => void runScheduledScan(bot), 90_000);
   scanTimer = setInterval(() => void runScheduledScan(bot), everyMs);
   logger.info({ everyMs }, "XAU bias scheduler started");
@@ -123,7 +117,7 @@ export function registerXauBiasHandlers(bot: MyBot): void {
       await ctx.reply("XAU bias is for Premium / VIP (or owner). Use /plans.");
       return;
     }
-    await ctx.reply("Analyzing XAUUSD (structure · FRVP · GEX · LTF)…");
+    await ctx.reply("Scanning XAUUSD — GEX · structure · FRVP · 15m CHoCH…");
     try {
       const r = await runXauConfluenceAnalysis();
       await ctx.reply(formatConfluenceMessage(r), { parse_mode: "Markdown" }).catch(async () => {
@@ -137,7 +131,7 @@ export function registerXauBiasHandlers(bot: MyBot): void {
 
   bot.command("setgex", async (ctx) => {
     if (!ctx.from || !isOwner(ctx.from.id)) {
-      await ctx.reply("Owner only. Customers cannot overwrite GEX levels.");
+      await ctx.reply("Owner only.");
       return;
     }
     const text = ctx.message?.text ?? "";
@@ -145,32 +139,32 @@ export function registerXauBiasHandlers(bot: MyBot): void {
     if ("error" in parsed) {
       const cur = await loadGexState();
       await ctx.reply(
-        `${parsed.error}\n\nCurrent GLD GEX:\n` +
+        `${parsed.error}\n\nCurrent:\n` +
           `spot=${cur.gldSpot ?? "—"} zg=${cur.zeroGamma ?? "—"} cw=${cur.callWall ?? "—"} pw=${cur.putWall ?? "—"} magnet=${cur.magnet ?? "—"}\n` +
-          `source=${cur.source} updated=${cur.updatedAt ?? "—"}`,
+          `source=${cur.source} lock=${cur.manualLock ? "on" : "off"} updated=${cur.updatedAt ?? "—"}`,
       );
       return;
     }
     const prev = await loadGexState();
     const next = {
+      ...prev,
       gldSpot: parsed.gldSpot ?? prev.gldSpot,
       zeroGamma: parsed.zeroGamma ?? prev.zeroGamma,
       callWall: parsed.callWall ?? prev.callWall,
       putWall: parsed.putWall ?? prev.putWall,
       magnet: parsed.magnet ?? prev.magnet,
-      source: "manual" as const,
+      netGex: prev.netGex,
+      source: (parsed.source ?? "manual") as "manual" | "auto" | "none",
+      manualLock: parsed.manualLock ?? true,
       updatedAt: new Date().toISOString(),
-      note: prev.note,
     };
     await saveGexState(next);
     await ctx.reply(
-      `✅ GEX saved (GLD levels)\n\n` +
-        `spot=${next.gldSpot ?? "—"}\n` +
-        `zg=${next.zeroGamma ?? "—"}\n` +
-        `cw=${next.callWall ?? "—"}\n` +
-        `pw=${next.putWall ?? "—"}\n` +
-        `magnet=${next.magnet ?? "—"}\n\n` +
-        `Converted to XAU on every /bias using live XAU/GLD ratio.`,
+      `✅ GEX saved\n\n` +
+        `spot=${next.gldSpot ?? "—"} zg=${next.zeroGamma ?? "—"}\n` +
+        `cw=${next.callWall ?? "—"} pw=${next.putWall ?? "—"} magnet=${next.magnet ?? "—"}\n` +
+        `manualLock=${next.manualLock ? "ON (auto will not overwrite)" : "OFF"}\n\n` +
+        `XAU conversion uses live XAU/GLD ratio on every /bias.`,
     );
   });
 }
