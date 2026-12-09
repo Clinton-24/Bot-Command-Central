@@ -1,6 +1,6 @@
 /**
  * XAUUSD multi-confluence bias + trade-plan engine
- * GEX resolved via gex.ts (live options → cache → spot proxy — always numeric when possible)
+ * Structure uses *significant* impulse legs only (min range filter).
  */
 import { logger } from "../../../lib/logger";
 import {
@@ -28,6 +28,7 @@ export type FibLevels = {
   direction: "bullish" | "bearish";
   swingLow: number;
   swingHigh: number;
+  rangePts: number;
 };
 
 export type FrvpLevels = { poc: number; vah: number; val: number };
@@ -174,27 +175,107 @@ function detectSwings(candles: Candle[], left = 2, right = 2): Swing[] {
   return swings;
 }
 
-function lastImpulseFib(candles: Candle[]): FibLevels | null {
-  const swings = detectSwings(candles, 2, 2);
-  if (swings.length < 2) return null;
-  const recent = swings.slice(-14);
-  let swingHigh: Swing | null = null;
-  let swingLow: Swing | null = null;
-  for (let i = recent.length - 1; i >= 0; i--) {
-    const s = recent[i]!;
-    if (!swingHigh && s.kind === "high") swingHigh = s;
-    if (!swingLow && s.kind === "low") swingLow = s;
-    if (swingHigh && swingLow) break;
+function zigzag(swings: Swing[]): Swing[] {
+  if (!swings.length) return [];
+  const zz: Swing[] = [swings[0]!];
+  for (let i = 1; i < swings.length; i++) {
+    const s = swings[i]!;
+    const last = zz[zz.length - 1]!;
+    if (s.kind === last.kind) {
+      if (s.kind === "high" && s.price >= last.price) zz[zz.length - 1] = s;
+      if (s.kind === "low" && s.price <= last.price) zz[zz.length - 1] = s;
+    } else {
+      zz.push(s);
+    }
   }
-  if (!swingHigh || !swingLow) return null;
-  const direction: "bullish" | "bearish" = swingHigh.i > swingLow.i ? "bullish" : "bearish";
-  const high = Math.max(swingHigh.price, swingLow.price);
-  const low = Math.min(swingHigh.price, swingLow.price);
+  return zz;
+}
+
+function atr(candles: Candle[], n = 14): number {
+  if (candles.length < n + 1) {
+    return Math.max(1, candles[candles.length - 1]!.h - candles[candles.length - 1]!.l);
+  }
+  let sum = 0;
+  for (let i = candles.length - n; i < candles.length; i++) {
+    const c = candles[i]!;
+    const prev = candles[i - 1]!;
+    sum += Math.max(c.h - c.l, Math.abs(c.h - prev.c), Math.abs(c.l - prev.c));
+  }
+  return sum / n;
+}
+
+/**
+ * Active impulse = most recent *significant* alternating swing leg.
+ * Min range: max(1.2% of price, 2.5× ATR) — kills micro-swing SELL spam.
+ */
+function lastImpulseFib(candles: Candle[]): FibLevels | null {
+  if (candles.length < 30) return null;
+  const price = candles[candles.length - 1]!.c;
+  const atrVal = atr(candles, 14);
+  const minRange = Math.max(price * 0.012, atrVal * 2.5);
+
+  const zz = zigzag(detectSwings(candles, 3, 3));
+  if (zz.length < 2) return null;
+
+  type Leg = { start: Swing; end: Swing; range: number; direction: "bullish" | "bearish" };
+  const legs: Leg[] = [];
+
+  for (let i = zz.length - 1; i >= 1; i--) {
+    const end = zz[i]!;
+    const start = zz[i - 1]!;
+    if (end.kind === start.kind) continue;
+    const range = Math.abs(end.price - start.price);
+    if (range < minRange) continue;
+    const direction: "bullish" | "bearish" =
+      end.kind === "high" && start.kind === "low"
+        ? "bullish"
+        : end.kind === "low" && start.kind === "high"
+          ? "bearish"
+          : end.price > start.price
+            ? "bullish"
+            : "bearish";
+    legs.push({ start, end, range, direction });
+  }
+
+  if (!legs.length) {
+    // Largest recent alternating leg as weak fallback
+    const tmp: Leg[] = [];
+    for (let i = zz.length - 1; i >= 1 && tmp.length < 8; i--) {
+      const end = zz[i]!;
+      const start = zz[i - 1]!;
+      if (end.kind === start.kind) continue;
+      const range = Math.abs(end.price - start.price);
+      const direction: "bullish" | "bearish" =
+        end.kind === "high" ? "bullish" : end.kind === "low" ? "bearish" : end.price > start.price ? "bullish" : "bearish";
+      tmp.push({ start, end, range, direction });
+    }
+    tmp.sort((a, b) => b.range - a.range);
+    if (tmp[0] && tmp[0].range >= minRange * 0.7) legs.push(tmp[0]);
+  }
+
+  if (!legs.length) return null;
+
+  let chosen = legs[0]!;
+  for (const leg of legs) {
+    const hi = Math.max(leg.start.price, leg.end.price);
+    const lo = Math.min(leg.start.price, leg.end.price);
+    const pad = (hi - lo) * 0.08;
+    if (price >= lo - pad && price <= hi + pad) {
+      chosen = leg;
+      break;
+    }
+  }
+
+  const high = Math.max(chosen.start.price, chosen.end.price);
+  const low = Math.min(chosen.start.price, chosen.end.price);
   const range = high - low;
   if (range <= 0) return null;
+
+  const direction = chosen.direction;
   const impulseEnd = direction === "bullish" ? high : low;
   const origin = direction === "bullish" ? low : high;
   const level = (r: number) => (direction === "bullish" ? impulseEnd - range * r : impulseEnd + range * r);
+
   return {
     origin,
     eq: level(0.5),
@@ -205,6 +286,7 @@ function lastImpulseFib(candles: Candle[]): FibLevels | null {
     direction,
     swingLow: low,
     swingHigh: high,
+    rangePts: range,
   };
 }
 
@@ -260,7 +342,8 @@ function detectFvgs(candles: Candle[]): { nearBull: boolean; nearBear: boolean }
   const price = candles[candles.length - 1]!.c;
   let nearBull = false;
   let nearBear = false;
-  for (let i = 2; i < candles.length; i++) {
+  const start = Math.max(2, candles.length - 40);
+  for (let i = start; i < candles.length; i++) {
     if (candles[i]!.l > candles[i - 2]!.h) {
       const top = candles[i]!.l;
       const bot = candles[i - 2]!.h;
@@ -276,7 +359,7 @@ function detectFvgs(candles: Candle[]): { nearBull: boolean; nearBear: boolean }
 }
 
 function detectChoch(candles: Candle[]): "bullish" | "bearish" | null {
-  const swings = detectSwings(candles, 2, 2);
+  const swings = zigzag(detectSwings(candles, 2, 2));
   if (swings.length < 3) return null;
   const price = candles[candles.length - 1]!.c;
   const last = swings[swings.length - 1]!;
@@ -289,23 +372,12 @@ function detectChoch(candles: Candle[]): "bullish" | "bearish" | null {
   const body = Math.abs(lastBar.c - lastBar.o) || 1e-9;
   const upper = lastBar.h - Math.max(lastBar.c, lastBar.o);
   const lower = Math.min(lastBar.c, lastBar.o) - lastBar.l;
-  if (lower > body * 1.6 && lower > upper) return "bullish";
-  if (upper > body * 1.6 && upper > lower) return "bearish";
+  if (lower > body * 1.8 && lower > upper * 1.2) return "bullish";
+  if (upper > body * 1.8 && upper > lower * 1.2) return "bearish";
   return null;
 }
 
-function atr(candles: Candle[], n = 14): number {
-  if (candles.length < n + 1) return candles[candles.length - 1]!.h - candles[candles.length - 1]!.l;
-  let sum = 0;
-  for (let i = candles.length - n; i < candles.length; i++) {
-    const c = candles[i]!;
-    const prev = candles[i - 1]!;
-    sum += Math.max(c.h - c.l, Math.abs(c.h - prev.c), Math.abs(c.l - prev.c));
-  }
-  return sum / n;
-}
-
-function nearLevel(price: number, level: number, tolPct = 0.15): boolean {
+function nearLevel(price: number, level: number, tolPct = 0.12): boolean {
   return Math.abs(price - level) / level <= tolPct / 100;
 }
 
@@ -333,6 +405,7 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   const h4 = resample4h(h1);
   const price = m30[m30.length - 1]!.c;
   const atr30 = atr(m30, 14);
+  const atr4h = atr(h4.length >= 20 ? h4 : h1, 14);
 
   const gex = await resolveGexState();
   const gldPrice = gex.gldSpot;
@@ -346,31 +419,30 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
     magnet: convert(gex.magnet),
   };
 
-  // Regime: always set when we have converted ZG (resolveGex guarantees numbers when spot works)
   let regime: GexRegime = "UNKNOWN";
   if (gexXau.zeroGamma != null) {
     if (price > gexXau.zeroGamma) {
       regime = "MEAN_REVERSION";
-      reasons.push(`XAU ${price.toFixed(1)} > ZG ${gexXau.zeroGamma.toFixed(1)} → Fade Extremes`);
+      reasons.push("XAU > ZG → Fade Extremes");
     } else {
       regime = "TREND_EXPANSION";
-      reasons.push(`XAU ${price.toFixed(1)} < ZG ${gexXau.zeroGamma.toFixed(1)} → Trend Expansion`);
+      reasons.push("XAU < ZG → Trend Expansion");
     }
-  } else if (gldPrice != null) {
-    // Should be rare — treat ATM = current XAU as ZG
-    regime = "MEAN_REVERSION";
-    reasons.push("ZG proxy at spot — Fade Extremes default");
   }
 
   if (gex.source === "auto") reasons.push("GEX live options");
   else if (gex.source === "cached") reasons.push("GEX cached + live spot");
-  else if (gex.source === "proxy") reasons.push("GEX spot/range proxy (options offline)");
-  else if (gex.source === "manual") reasons.push("GEX manual lock");
+  else if (gex.source === "proxy") reasons.push("GEX proxy (options offline — walls approximate)");
+  else if (gex.source === "manual") reasons.push("GEX manual");
 
-  const fib = lastImpulseFib(h4.length >= 25 ? h4 : h1);
+  const fib = lastImpulseFib(h4.length >= 40 ? h4 : h1);
   if (fib) {
     layers.structure = true;
-    reasons.push(`Impulse ${fib.direction} ${fib.swingLow.toFixed(1)}–${fib.swingHigh.toFixed(1)}`);
+    reasons.push(
+      `Impulse ${fib.direction} ${fib.swingLow.toFixed(1)}–${fib.swingHigh.toFixed(1)} (${fib.rangePts.toFixed(0)} pts)`,
+    );
+  } else {
+    reasons.push("No significant HTF impulse (min ~1.2% / 2.5 ATR)");
   }
 
   const frvp = fib ? computeFrvp(h4.length >= 20 ? h4 : h1, fib.swingLow, fib.swingHigh) : null;
@@ -384,16 +456,19 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
 
   let inDiscount = false;
   let inPremium = false;
+  let inCore = false;
   let inDeep = false;
   if (fib) {
     if (fib.direction === "bullish") {
-      inDiscount = inBand(price, fib.ote, fib.eq) || nearLevel(price, fib.r618, 0.12);
+      inCore = inBand(price, fib.ote, fib.eq) || nearLevel(price, fib.r618, 0.12);
       inDeep = inBand(price, fib.r786, fib.ote);
-      if (inDiscount || inDeep) layers.zone = true;
+      inDiscount = inCore || inDeep;
+      if (inDiscount) layers.zone = true;
     } else {
-      inPremium = inBand(price, fib.eq, fib.ote) || nearLevel(price, fib.r618, 0.12);
+      inCore = inBand(price, fib.eq, fib.ote) || nearLevel(price, fib.r618, 0.12);
       inDeep = inBand(price, fib.ote, fib.r786);
-      if (inPremium || inDeep) layers.zone = true;
+      inPremium = inCore || inDeep;
+      if (inPremium) layers.zone = true;
     }
   }
 
@@ -423,48 +498,56 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   let tp3: number | null = null;
   let slNote = "";
 
-  if (fib?.direction === "bullish" && (inDiscount || inDeep) && !blockedLong) {
-    const ltfOk = choch === "bullish" || fvgNear === "bull" || (layers.volume && choch !== "bearish");
-    if (ltfOk || layers.volume) {
+  const bullLtf = choch === "bullish" || fvgNear === "bull";
+  const bearLtf = choch === "bearish" || fvgNear === "bear";
+
+  if (fib?.direction === "bullish" && inDiscount && !blockedLong) {
+    const ok = inCore ? bullLtf || (layers.volume && !bearLtf) : bullLtf;
+    if (ok) {
       bias = "BUY";
       entryLow = Math.min(fib.ote, fib.r618);
       entryHigh = Math.max(fib.eq, fib.r618);
-      stop = Math.min(fib.r786, fib.origin) - atr30 * 0.35;
-      slNote = "Below 0.786 / origin + ATR";
-      tp1 = regime === "MEAN_REVERSION" && frvp ? frvp.poc : fib.eq;
-      tp2 = fib.impulseEnd;
-      tp3 =
-        gexXau.callWall != null
-          ? gexXau.callWall
-          : frvp
-            ? frvp.vah + (frvp.vah - frvp.val) * 0.5
-            : fib.impulseEnd + (fib.swingHigh - fib.swingLow) * 0.25;
+      if (entryLow > entryHigh) {
+        const t = entryLow;
+        entryLow = entryHigh;
+        entryHigh = t;
+      }
+      stop = Math.min(fib.r786, fib.origin) - Math.max(atr30 * 0.35, atr4h * 0.15);
+      slNote = "Beyond 0.786 / origin + ATR";
       const mid = (entryLow + entryHigh) / 2;
-      if (tp1 != null && stop != null && rr(mid, stop, tp1) < 1.5) {
+      tp1 = frvp && regime === "MEAN_REVERSION" ? frvp.poc : fib.eq;
+      if (tp1 <= mid) tp1 = fib.eq > mid ? fib.eq : mid + atr30;
+      tp2 = fib.impulseEnd;
+      if (tp2 <= mid) tp2 = mid + atr30 * 2;
+      tp3 =
+        gexXau.callWall != null && gexXau.callWall > tp2
+          ? gexXau.callWall
+          : tp2 + Math.max(atr30, fib.rangePts * 0.15);
+      if (rr(mid, stop, tp1) < 1.5) {
         stop = mid - Math.abs(tp1 - mid) / 1.5;
         slNote += " (R:R adj)";
       }
     }
-  } else if (fib?.direction === "bearish" && (inPremium || inDeep) && !blockedShort) {
-    const ltfOk = choch === "bearish" || fvgNear === "bear" || (layers.volume && choch !== "bullish");
-    if (ltfOk || layers.volume) {
+  } else if (fib?.direction === "bearish" && inPremium && !blockedShort) {
+    const ok = inCore ? bearLtf || (layers.volume && !bullLtf) : bearLtf;
+    if (ok) {
       bias = "SELL";
       entryLow = Math.min(fib.eq, fib.r618);
       entryHigh = Math.max(fib.ote, fib.r618);
-      stop = Math.max(fib.r786, fib.origin) + atr30 * 0.35;
-      slNote = "Above 0.786 / origin + ATR";
-      tp1 = regime === "MEAN_REVERSION" && frvp ? frvp.val : fib.eq;
-      tp2 = fib.impulseEnd;
-      tp3 =
-        gexXau.zeroGamma != null
-          ? gexXau.zeroGamma
-          : gexXau.putWall != null
-            ? gexXau.putWall
-            : frvp
-              ? frvp.val - (frvp.vah - frvp.val) * 0.5
-              : fib.impulseEnd - (fib.swingHigh - fib.swingLow) * 0.25;
+      stop = Math.max(fib.r786, fib.origin) + Math.max(atr30 * 0.35, atr4h * 0.15);
+      slNote = "Beyond 0.786 / origin + ATR";
       const mid = (entryLow + entryHigh) / 2;
-      if (tp1 != null && stop != null && rr(mid, stop, tp1) < 1.5) {
+      tp1 = frvp && regime === "MEAN_REVERSION" ? frvp.val : fib.eq;
+      if (tp1 >= mid) tp1 = fib.eq < mid ? fib.eq : mid - atr30;
+      tp2 = fib.impulseEnd;
+      if (tp2 >= mid) tp2 = mid - atr30 * 2;
+      tp3 =
+        gexXau.putWall != null && gexXau.putWall < tp2
+          ? gexXau.putWall
+          : gexXau.zeroGamma != null && gexXau.zeroGamma < mid
+            ? gexXau.zeroGamma
+            : tp2 - Math.max(atr30, fib.rangePts * 0.15);
+      if (rr(mid, stop, tp1) < 1.5) {
         stop = mid + Math.abs(tp1 - mid) / 1.5;
         slNote += " (R:R adj)";
       }
@@ -480,6 +563,12 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
     reasons.push("Blocked above Put Wall");
   }
 
+  if (bias === "WAIT") {
+    if (!fib) reasons.push("WAIT — no valid impulse");
+    else if (!layers.zone) reasons.push("WAIT — price outside 0.5–0.786 of active leg");
+    else if (!bullLtf && !bearLtf) reasons.push("WAIT — no matching LTF confirmation");
+  }
+
   let score = 0;
   if (layers.structure) score++;
   if (layers.zone) score++;
@@ -489,9 +578,22 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
 
   const midEntry =
     entryLow != null && entryHigh != null ? (entryLow + entryHigh) / 2 : entryLow ?? entryHigh;
-  const rr1 = midEntry != null && stop != null && tp1 != null ? rr(midEntry, stop, tp1) : null;
-  const rr2 = midEntry != null && stop != null && tp2 != null ? rr(midEntry, stop, tp2) : null;
-  const rr3 = midEntry != null && stop != null && tp3 != null ? rr(midEntry, stop, tp3) : null;
+  let rr1 = midEntry != null && stop != null && tp1 != null ? rr(midEntry, stop, tp1) : null;
+  let rr2 = midEntry != null && stop != null && tp2 != null ? rr(midEntry, stop, tp2) : null;
+  let rr3 = midEntry != null && stop != null && tp3 != null ? rr(midEntry, stop, tp3) : null;
+
+  if (bias === "BUY" && midEntry != null && tp1 != null && tp1 <= midEntry) {
+    bias = "WAIT";
+    entryLow = entryHigh = stop = tp1 = tp2 = tp3 = null;
+    rr1 = rr2 = rr3 = null;
+    reasons.push("Plan discarded — TP not above entry");
+  }
+  if (bias === "SELL" && midEntry != null && tp1 != null && tp1 >= midEntry) {
+    bias = "WAIT";
+    entryLow = entryHigh = stop = tp1 = tp2 = tp3 = null;
+    rr1 = rr2 = rr3 = null;
+    reasons.push("Plan discarded — TP not below entry");
+  }
 
   return {
     bias,
@@ -536,7 +638,7 @@ export function formatConfluenceMessage(r: ConfluenceResult): string {
       ? "Fade Extremes (above Zero Gamma)"
       : r.regime === "TREND_EXPANSION"
         ? "Trend Expansion (below Zero Gamma)"
-        : "Regime pending spot";
+        : "Regime pending";
 
   const lines: string[] = [
     `*XAUUSD 30M — FINAL BIAS: ${r.bias} (${r.score}/${r.maxScore} Confluence)* ${emoji}`,
@@ -550,7 +652,10 @@ export function formatConfluenceMessage(r: ConfluenceResult): string {
 
   if (r.fib) {
     lines.push(
-      `*Zone & Structure:* ${r.fib.direction} · Fib 0.618–0.705 (${f(r.fib.r618, 1)}–${f(r.fib.ote, 1)}) · EQ ${f(r.fib.eq, 1)} · 0.786 ${f(r.fib.r786, 1)}`,
+      `*Zone & Structure:* ${r.fib.direction} leg ${f(r.fib.swingLow, 1)}→${f(r.fib.swingHigh, 1)} (${f(r.fib.rangePts, 0)} pts)`,
+    );
+    lines.push(
+      `Fib 0.5 ${f(r.fib.eq, 1)} · 0.618 ${f(r.fib.r618, 1)} · OTE ${f(r.fib.ote, 1)} · 0.786 ${f(r.fib.r786, 1)}`,
     );
   }
   if (r.frvp) {
@@ -578,7 +683,7 @@ export function formatConfluenceMessage(r: ConfluenceResult): string {
 
   if (r.reasons.length) {
     lines.push(``);
-    lines.push(`*Notes:* ${r.reasons.slice(0, 6).join(" · ")}`);
+    lines.push(`*Notes:* ${r.reasons.slice(0, 7).join(" · ")}`);
   }
   lines.push(``);
   lines.push(`_${new Date(r.at).toLocaleString("en-GB", { timeZone: "Africa/Nairobi" })} EAT · XAU ${f(r.price, 2)}_`);
