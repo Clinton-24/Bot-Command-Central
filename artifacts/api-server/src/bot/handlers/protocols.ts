@@ -1,8 +1,7 @@
 /**
- * Customer protocols — user states why they use the bot;
- * main menu only shows buttons for selected categories.
+ * User focus protocols — OWNER ONLY assignment.
+ * Customers never self-edit; menu is filtered by owner-set protocols.
  */
-import { InlineKeyboard } from "grammy";
 import { eq } from "drizzle-orm";
 import { db, accessTable } from "@workspace/db";
 import type { MyBot } from "../index";
@@ -48,7 +47,7 @@ export function serializeProtocols(keys: ProtocolKey[]): string {
   return [...new Set(keys)].join(",");
 }
 
-/** Map free-text reason → protocol keys */
+/** Map free-text reason → protocol keys (owner tooling) */
 export function detectProtocolsFromText(text: string): ProtocolKey[] {
   const t = text.toLowerCase();
   const found = new Set<ProtocolKey>();
@@ -64,7 +63,6 @@ export function detectProtocolsFromText(text: string): ProtocolKey[] {
   for (const r of rules) {
     if (r.words.some((w) => t.includes(w))) found.add(r.key);
   }
-  // Forex intent usually needs trading tools too
   if (found.has("forex") && !found.has("trading")) found.add("trading");
   return [...found];
 }
@@ -73,7 +71,6 @@ export async function getUserProtocols(userId: number): Promise<ProtocolKey[]> {
   if (isOwner(userId)) return [...ALL_KEYS];
   try {
     const [row] = await db.select().from(accessTable).where(eq(accessTable.userId, userId));
-    // protocols column may be undefined until migration — use (row as any)
     const raw = (row as { protocols?: string | null } | undefined)?.protocols;
     return parseProtocols(raw);
   } catch (err) {
@@ -99,7 +96,6 @@ export async function setUserProtocols(userId: number, keys: ProtocolKey[]): Pro
         set: { protocols: value } as Record<string, unknown>,
       });
   } catch (err) {
-    // Fallback if drizzle schema lag: raw SQL
     logger.warn({ err }, "setUserProtocols drizzle failed — trying SQL");
     const { pool } = await import("@workspace/db");
     await pool.query(
@@ -115,124 +111,63 @@ export function userHasProtocol(protocols: ProtocolKey[], key: ProtocolKey): boo
   return protocols.includes(key);
 }
 
-function protocolsKeyboard(selected: ProtocolKey[]): InlineKeyboard {
-  const kb = new InlineKeyboard();
-  for (const key of ALL_KEYS) {
-    const meta = PROTOCOL_META[key];
-    const on = selected.includes(key);
-    kb.text(`${on ? "✅" : "⬜"} ${meta.emoji} ${meta.label}`, `proto:toggle:${key}`).row();
-  }
-  kb.text("✍️ Describe my goal", "proto:describe")
-    .row()
-    .text("💾 Save & open menu", "proto:save")
-    .text("🏠 Menu", "menu:main");
-  return kb;
-}
-
-function protocolsText(selected: ProtocolKey[]): string {
-  const lines = selected.length
-    ? selected.map((k) => `• ${PROTOCOL_META[k].emoji} ${PROTOCOL_META[k].label}`).join("\n")
-    : "_None selected yet — pick categories or describe your goal._";
-  return (
-    `📋 *Your protocols*\n━━━━━━━━━━━━━━━━━━\n\n` +
-    `Tell the bot what you use it for. Your menu will only show those tools.\n\n` +
-    `*Active:*\n${lines}\n\n` +
-    `Toggle categories below, or describe your goal in one message.`
+async function denyCustomerProtocols(ctx: BotContext): Promise<void> {
+  await ctx.reply(
+    "Focus / protocols are set by the owner only.\n\n" +
+      "Your menu shows the categories assigned to your account. Contact support if you need a change.",
   );
-}
-
-export async function openProtocolsPanel(ctx: BotContext): Promise<void> {
-  const userId = ctx.from?.id;
-  if (!userId) return;
-  if (isOwner(userId)) {
-    await ctx.reply("👑 Owner sees every category — protocols are for customers.");
-    return;
-  }
-  const selected = await getUserProtocols(userId);
-  const text = protocolsText(selected);
-  const kb = protocolsKeyboard(selected);
-  try {
-    if (ctx.callbackQuery) {
-      await ctx.editMessageText(text, { parse_mode: "Markdown", reply_markup: kb });
-    } else {
-      await ctx.reply(text, { parse_mode: "Markdown", reply_markup: kb });
-    }
-  } catch {
-    await ctx.reply(text.replace(/[*_`]/g, ""), { reply_markup: kb });
-  }
 }
 
 export function registerProtocolsHandlers(bot: MyBot): void {
   bot.command("protocols", async (ctx) => {
-    await openProtocolsPanel(ctx);
-  });
-
-  bot.callbackQuery("proto:panel", async (ctx) => {
-    await ctx.answerCallbackQuery();
-    await openProtocolsPanel(ctx);
-  });
-
-  bot.callbackQuery(/^proto:toggle:(.+)$/, async (ctx) => {
-    await ctx.answerCallbackQuery();
-    const userId = ctx.from?.id;
-    if (!userId || isOwner(userId)) return;
-    const key = ctx.match![1] as ProtocolKey;
-    if (!ALL_KEYS.includes(key)) return;
-    let selected = await getUserProtocols(userId);
-    if (selected.includes(key)) selected = selected.filter((k) => k !== key);
-    else selected = [...selected, key];
-    // staging in session until save — still persist toggles live for simplicity
-    await setUserProtocols(userId, selected);
-    const text = protocolsText(selected);
-    const kb = protocolsKeyboard(selected);
-    await ctx.editMessageText(text, { parse_mode: "Markdown", reply_markup: kb }).catch(() => {});
-  });
-
-  bot.callbackQuery("proto:describe", async (ctx) => {
-    await ctx.answerCallbackQuery();
-    ctx.session.pendingAction = "proto:describe";
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await denyCustomerProtocols(ctx);
+      return;
+    }
     await ctx.reply(
-      "✍️ Send one short message about why you use this bot.\n\n" +
-        "Example: *I only need forex news and gold trading alerts*",
+      "👑 *Owner — set customer focus*\n\n" +
+        "Use the access panel:\n" +
+        "• /access → pick user → *Edit focus*\n" +
+        "• or /setprotocols <userId> forex,trading,shop\n\n" +
+        "Customers cannot change their own protocols.",
       { parse_mode: "Markdown" },
     );
   });
 
-  bot.callbackQuery("proto:save", async (ctx) => {
-    await ctx.answerCallbackQuery("Saved");
-    const userId = ctx.from?.id;
-    if (!userId) return;
-    const selected = await getUserProtocols(userId);
-    if (!selected.length) {
-      await ctx.reply("Pick at least one category (or describe your goal) before saving.");
+  bot.callbackQuery("proto:panel", async (ctx) => {
+    await ctx.answerCallbackQuery();
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await denyCustomerProtocols(ctx);
       return;
     }
-    const { sendMainMenu } = await import("./menu");
-    await ctx.reply(
-      `✅ Protocols saved.\nYou will only see: ${selected.map((k) => PROTOCOL_META[k].label).join(", ")}`,
-    );
-    await sendMainMenu(ctx);
+    await ctx.reply("Use /access → user → Edit focus to change a customer’s protocols.");
+  });
+
+  // Legacy customer callbacks — hard deny
+  bot.callbackQuery(/^proto:toggle:(.+)$/, async (ctx) => {
+    await ctx.answerCallbackQuery({ text: "Owner only" });
+    if (!ctx.from || !isOwner(ctx.from.id)) await denyCustomerProtocols(ctx);
+  });
+
+  bot.callbackQuery("proto:describe", async (ctx) => {
+    await ctx.answerCallbackQuery({ text: "Owner only" });
+    if (!ctx.from || !isOwner(ctx.from.id)) await denyCustomerProtocols(ctx);
+  });
+
+  bot.callbackQuery("proto:save", async (ctx) => {
+    await ctx.answerCallbackQuery({ text: "Owner only" });
+    if (!ctx.from || !isOwner(ctx.from.id)) await denyCustomerProtocols(ctx);
   });
 }
 
-/** Handle free-text protocol description from pendingAction */
+/** Owner free-text focus (if pendingAction set from access flow) — not for customers */
 export async function processProtocolDescribe(ctx: BotContext, text: string): Promise<void> {
-  const userId = ctx.from?.id;
-  if (!userId) return;
-  const detected = detectProtocolsFromText(text);
-  if (!detected.length) {
-    await ctx.reply(
-      "Could not map that to a category. Try mentioning: forex, trading, shop, cards, social, meetings, or AI.",
-    );
+  if (!ctx.from || !isOwner(ctx.from.id)) {
+    ctx.session.pendingAction = undefined;
+    await denyCustomerProtocols(ctx);
     return;
   }
-  await setUserProtocols(userId, detected);
+  void text;
   ctx.session.pendingAction = undefined;
-  await ctx.reply(
-    `✅ Detected protocols:\n` +
-      detected.map((k) => `• ${PROTOCOL_META[k].emoji} ${PROTOCOL_META[k].label}`).join("\n") +
-      `\n\nYour menu is filtered. Change anytime with /protocols`,
-  );
-  const { sendMainMenu } = await import("./menu");
-  await sendMainMenu(ctx);
+  await ctx.reply("Use /setprotocols <userId> key1,key2 or Access → Edit focus.");
 }

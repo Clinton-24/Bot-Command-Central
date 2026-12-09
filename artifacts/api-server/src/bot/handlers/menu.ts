@@ -28,6 +28,7 @@ export async function mainMenuKeyboard(userId?: number): Promise<InlineKeyboard>
 
   const show = (key: string) => owner || protocols.includes(key);
 
+  // No owner-assigned focus → minimal safe menu (shop + plans only)
   if (!owner && protocols.length === 0) {
     kb.text("🛍️ Shop", "cardshop:main")
       .row()
@@ -305,8 +306,8 @@ export function registerMenuHandlers(bot: MyBot): void {
     if (ctx.from && !isOwner(ctx.from.id)) {
       const { getUserProtocols } = await import("./protocols");
       const p = await getUserProtocols(ctx.from.id);
-      if (!p.includes("forex") && !p.includes("trading")) {
-        await ctx.reply("Forex is not in your protocols. Open 📋 Protocols to enable it.");
+      if (p.length > 0 && !p.includes("forex") && !p.includes("trading")) {
+        await ctx.reply("This category is not enabled on your account. Contact the owner if you need access.");
         return;
       }
     }
@@ -319,8 +320,8 @@ export function registerMenuHandlers(bot: MyBot): void {
     if (ctx.from && !isOwner(ctx.from.id)) {
       const { getUserProtocols } = await import("./protocols");
       const p = await getUserProtocols(ctx.from.id);
-      if (!p.includes("trading") && !p.includes("forex")) {
-        await ctx.reply("Trading is not in your protocols. Open 📋 Protocols to enable it.");
+      if (p.length > 0 && !p.includes("trading") && !p.includes("forex")) {
+        await ctx.reply("This category is not enabled on your account. Contact the owner if you need access.");
         return;
       }
     }
@@ -334,12 +335,13 @@ export function registerMenuHandlers(bot: MyBot): void {
       `❓ *HELP*\n━━━━━━━━━━━━━━━━━━\n\n` +
       `/start — Welcome\n` +
       `/menu — Main menu\n` +
-      `/protocols — Choose your categories\n` +
       `/shop · /buy — open Shop\n` +
       `/crescent — Crescent AI\n` +
       `/plans — Subscription plans\n` +
       `/trading — Trading desk\n` +
       `/fxnews — Forex economic calendar\n` +
+      `/bias — XAUUSD bias (Premium / VIP)\n` +
+      `/vix — Market regime (Premium / VIP)\n` +
       `/exit — Leave Crescent chat\n` +
       `/id — Your Telegram ID`;
     try {

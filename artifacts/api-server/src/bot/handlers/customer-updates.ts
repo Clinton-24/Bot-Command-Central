@@ -4,14 +4,14 @@
  * - Owner can resend anytime with /customerupdate
  */
 import { InlineKeyboard } from "grammy";
-import { and, eq, ne, or } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { db, accessTable, pool } from "@workspace/db";
 import type { MyBot } from "../index";
 import { isOwner } from "../helpers";
 import { logger } from "../../lib/logger";
 
 /** Bump this string whenever you want the one-shot deploy broadcast to fire again */
-export const CUSTOMER_UPDATE_ID = "2026-12-09-bias-vix-protocols";
+export const CUSTOMER_UPDATE_ID = "2026-12-09-bias-vix-v2";
 
 const KV_KEY = "customer_update_last_id";
 
@@ -19,38 +19,35 @@ function customerUpdateText(): string {
   return (
     `🌙 *Crescent — What's new*\n` +
     `━━━━━━━━━━━━━━━━━━\n\n` +
-    `Fresh tools are live. Here's what you can use and how:\n\n` +
-    `*1) Protocols (personal menu)*\n` +
-    `Tell the bot what you use it for — Forex, Trading, Shop, AI, etc.\n` +
-    `Your main menu will only show those tools.\n` +
-    `→ Tap *Protocols* or send /protocols\n\n` +
-    `*2) XAUUSD Bias Engine* _(Premium / VIP)_\n` +
-    `Multi-layer gold bias: structure + Fib, volume profile, GEX, 15m confirmation.\n` +
-    `→ Send /bias for BUY / SELL / WAIT + entry, SL, TP1–TP3\n\n` +
-    `*3) VIX Fear & Greed* _(Premium / VIP)_\n` +
-    `Market regime monitor + daily summary ~08:00 EAT.\n` +
+    `Here's what you can use right now:\n\n` +
+    `*1) XAUUSD Bias Engine* _(Premium / VIP)_\n` +
+    `Gold multi-layer bias: structure, Fib zones, volume profile, GEX, and short-timeframe confirmation.\n` +
+    `→ Send /bias for BUY / SELL / WAIT plus entry, SL, TP1–TP3\n\n` +
+    `*2) VIX Fear & Greed* _(Premium / VIP)_\n` +
+    `Market regime monitor + daily summary around 08:00 EAT.\n` +
     `Impulse alerts when risk shifts hard.\n` +
     `→ Send /vix for a live snapshot\n\n` +
-    `*4) Plans & access*\n` +
-    `Upgrade for full trading stack and higher AI limits.\n` +
+    `*3) Forex news*\n` +
+    `Economic calendar and event context.\n` +
+    `→ Tap *Forex news* or /fxnews\n\n` +
+    `*4) Plans*\n` +
+    `Upgrade for the full trading stack and higher AI limits.\n` +
     `→ Tap *Plans* or /plans\n\n` +
     `*Quick tips*\n` +
     `• /menu — home\n` +
-    `• /fxnews — economic calendar (news stays available)\n` +
     `• /exit — leave Crescent chat mode\n\n` +
-    `_Tap a button below to jump in._`
+    `_Your available buttons are set by the account owner. Tap below to jump in._`
   );
 }
 
 function customerUpdateKeyboard(): InlineKeyboard {
   return new InlineKeyboard()
-    .text("📋 Protocols", "proto:panel")
     .text("🥇 Gold bias", "cus:bias")
-    .row()
     .text("📊 VIX", "cus:vix")
-    .text("📰 Forex news", "menu:fxnews")
     .row()
+    .text("📰 Forex news", "menu:fxnews")
     .text("💳 Plans", "sub:panel")
+    .row()
     .text("🏠 Menu", "menu:main");
 }
 
@@ -135,7 +132,6 @@ export async function broadcastCustomerUpdate(
 }
 
 export function registerCustomerUpdateHandlers(bot: MyBot): void {
-  // Deep-link style buttons for customers who may lack slash habits
   bot.callbackQuery("cus:bias", async (ctx) => {
     await ctx.answerCallbackQuery();
     await ctx.reply("Run /bias for the live XAUUSD confluence card (Premium / VIP).");
@@ -157,7 +153,6 @@ export function registerCustomerUpdateHandlers(bot: MyBot): void {
   });
 }
 
-/** Call once after bot is ready (e.g. from server boot). Non-blocking safe. */
 export function scheduleCustomerUpdateBroadcast(bot: MyBot): void {
   setTimeout(() => {
     void broadcastCustomerUpdate(bot, { force: false }).catch((err) =>
