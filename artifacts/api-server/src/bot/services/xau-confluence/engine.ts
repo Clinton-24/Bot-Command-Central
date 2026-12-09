@@ -1,33 +1,20 @@
 /**
  * XAUUSD multi-confluence bias + trade-plan engine
- *
- * Layers:
- *  1) GLD GEX — auto options chain (Yahoo) + manual /setgex override (bot_kv)
- *  2) HTF structure + true Fib retracement (4H)
- *  3) FRVP (POC / VAH / VAL)
- *  4) LTF FVG + 15m CHoCH/rejection
- *
- * Runtime: TypeScript / Grammy (existing bot). Not a separate Python process.
+ * GEX resolved via gex.ts (live options → cache → spot proxy — always numeric when possible)
  */
-import { pool } from "@workspace/db";
 import { logger } from "../../../lib/logger";
+import {
+  resolveGexState,
+  loadGexState,
+  saveGexState,
+  type GexState,
+} from "./gex";
+
+export type { GexState };
+export { loadGexState, saveGexState, resolveGexState };
 
 export type Bias = "BUY" | "SELL" | "WAIT";
 export type GexRegime = "MEAN_REVERSION" | "TREND_EXPANSION" | "UNKNOWN";
-
-export type GexState = {
-  gldSpot: number | null;
-  zeroGamma: number | null;
-  callWall: number | null;
-  putWall: number | null;
-  magnet: number | null;
-  netGex: number | null;
-  source: "manual" | "auto" | "none";
-  updatedAt: string | null;
-  note?: string;
-  /** When true, automated fetch will not overwrite ZG/CW/PW/magnet */
-  manualLock?: boolean;
-};
 
 export type Candle = { t: number; o: number; h: number; l: number; c: number; v: number };
 
@@ -80,57 +67,8 @@ export type ConfluenceResult = {
   at: string;
 };
 
-const GEX_KV_KEY = "xau_gex_state";
 const YAHOO_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
-
-async function ensureBotKv(): Promise<void> {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS bot_kv (
-      key TEXT PRIMARY KEY,
-      value TEXT,
-      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-    );
-  `);
-}
-
-export async function loadGexState(): Promise<GexState> {
-  try {
-    await ensureBotKv();
-    const r = await pool.query(`SELECT value FROM bot_kv WHERE key = $1 LIMIT 1`, [GEX_KV_KEY]);
-    const raw = r.rows[0]?.value as string | undefined;
-    if (!raw) {
-      return emptyGex();
-    }
-    return { ...emptyGex(), ...(JSON.parse(raw) as GexState) };
-  } catch {
-    return emptyGex();
-  }
-}
-
-function emptyGex(): GexState {
-  return {
-    gldSpot: null,
-    zeroGamma: null,
-    callWall: null,
-    putWall: null,
-    magnet: null,
-    netGex: null,
-    source: "none",
-    updatedAt: null,
-    manualLock: false,
-  };
-}
-
-export async function saveGexState(state: GexState): Promise<void> {
-  await ensureBotKv();
-  await pool.query(
-    `INSERT INTO bot_kv (key, value, updated_at)
-     VALUES ($1, $2, NOW())
-     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
-    [GEX_KV_KEY, JSON.stringify(state)],
-  );
-}
 
 async function fetchYahooCandles(symbol: string, interval: string, range: string): Promise<Candle[]> {
   const hosts = ["query1", "query2"] as const;
@@ -215,219 +153,6 @@ function resample4h(hourly: Candle[]): Candle[] {
       };
     });
 }
-
-/* ─── Black-Scholes gamma + GLD options GEX ───────────────────────── */
-
-function normPdf(x: number): number {
-  return Math.exp(-0.5 * x * x) / Math.sqrt(2 * Math.PI);
-}
-
-function bsGamma(S: number, K: number, T: number, sigma: number, r = 0.05): number {
-  if (S <= 0 || K <= 0 || T <= 0 || sigma <= 0) return 0;
-  const sqrtT = Math.sqrt(T);
-  const d1 = (Math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / (sigma * sqrtT);
-  return normPdf(d1) / (S * sigma * sqrtT);
-}
-
-type OptRow = { strike: number; oi: number; iv: number; type: "call" | "put"; expMs: number };
-
-async function fetchGldOptionsChain(): Promise<{ spot: number; rows: OptRow[] } | null> {
-  try {
-    const url = "https://query2.finance.yahoo.com/v7/finance/options/GLD";
-    const res = await fetch(url, {
-      signal: AbortSignal.timeout(20_000),
-      headers: { "User-Agent": YAHOO_UA, Accept: "application/json" },
-    });
-    if (!res.ok) throw new Error(`options HTTP ${res.status}`);
-    const data = (await res.json()) as {
-      optionChain?: {
-        result?: Array<{
-          quote?: { regularMarketPrice?: number };
-          expirationDates?: number[];
-          options?: Array<{
-            expirationDate?: number;
-            calls?: Array<{ strike?: number; openInterest?: number; impliedVolatility?: number }>;
-            puts?: Array<{ strike?: number; openInterest?: number; impliedVolatility?: number }>;
-          }>;
-        }>;
-      };
-    };
-    const chain = data.optionChain?.result?.[0];
-    if (!chain) return null;
-    const spot = chain.quote?.regularMarketPrice;
-    if (spot == null || !Number.isFinite(spot)) return null;
-
-    // Prefer nearest 1–2 expiries (0DTE / near-term magnet relevant)
-    const options = chain.options ?? [];
-    const rows: OptRow[] = [];
-    for (const block of options.slice(0, 2)) {
-      const expMs = (block.expirationDate ?? 0) * 1000;
-      for (const c of block.calls ?? []) {
-        if (c.strike == null) continue;
-        rows.push({
-          strike: c.strike,
-          oi: c.openInterest ?? 0,
-          iv: c.impliedVolatility ?? 0.2,
-          type: "call",
-          expMs,
-        });
-      }
-      for (const p of block.puts ?? []) {
-        if (p.strike == null) continue;
-        rows.push({
-          strike: p.strike,
-          oi: p.openInterest ?? 0,
-          iv: p.impliedVolatility ?? 0.2,
-          type: "put",
-          expMs,
-        });
-      }
-    }
-    if (!rows.length) return null;
-    return { spot, rows };
-  } catch (err) {
-    logger.warn({ err }, "GLD options chain fetch failed");
-    return null;
-  }
-}
-
-function computeGexFromChain(spot: number, rows: OptRow[]): Partial<GexState> {
-  const now = Date.now();
-  const byStrike = new Map<number, { callGex: number; putGex: number; callOi: number; putOi: number }>();
-
-  for (const row of rows) {
-    const T = Math.max((row.expMs - now) / (365.25 * 24 * 3600 * 1000), 1 / 365);
-    const sigma = Math.max(0.05, Math.min(2, row.iv || 0.2));
-    const g = bsGamma(spot, row.strike, T, sigma);
-    // Dealer GEX convention (scaled): OI * 100 * gamma * S^2 * 0.01
-    const gex = row.oi * 100 * g * spot * spot * 0.01;
-    const cur = byStrike.get(row.strike) ?? { callGex: 0, putGex: 0, callOi: 0, putOi: 0 };
-    if (row.type === "call") {
-      cur.callGex += gex;
-      cur.callOi += row.oi;
-    } else {
-      cur.putGex -= gex; // puts contribute negative dealer GEX
-      cur.putOi += row.oi;
-    }
-    byStrike.set(row.strike, cur);
-  }
-
-  const strikes = [...byStrike.keys()].sort((a, b) => a - b);
-  let net = 0;
-  let callWall: number | null = null;
-  let putWall: number | null = null;
-  let maxCall = -Infinity;
-  let maxPutAbs = -Infinity;
-
-  // Cumulative net from low strikes → find zero cross for Zero Gamma
-  let cum = 0;
-  let zeroGamma: number | null = null;
-  let prevCum = 0;
-  let prevK = strikes[0] ?? spot;
-
-  for (const k of strikes) {
-    const n = byStrike.get(k)!;
-    const netK = n.callGex + n.putGex;
-    net += netK;
-    if (n.callGex > maxCall) {
-      maxCall = n.callGex;
-      callWall = k;
-    }
-    if (Math.abs(n.putGex) > maxPutAbs) {
-      maxPutAbs = Math.abs(n.putGex);
-      putWall = k;
-    }
-    cum += netK;
-    if (zeroGamma == null && prevCum <= 0 && cum >= 0) {
-      // linear interpolate
-      const w = Math.abs(cum - prevCum) < 1e-9 ? 0.5 : Math.abs(prevCum) / Math.abs(cum - prevCum);
-      zeroGamma = prevK + (k - prevK) * w;
-    }
-    if (zeroGamma == null && prevCum >= 0 && cum <= 0) {
-      const w = Math.abs(cum - prevCum) < 1e-9 ? 0.5 : Math.abs(prevCum) / Math.abs(cum - prevCum);
-      zeroGamma = prevK + (k - prevK) * w;
-    }
-    prevCum = cum;
-    prevK = k;
-  }
-
-  if (zeroGamma == null) zeroGamma = spot; // fallback near spot
-
-  // Magnet: near-term high OI strike closest to spot
-  let magnet: number | null = null;
-  let bestOi = -1;
-  for (const k of strikes) {
-    if (Math.abs(k - spot) > spot * 0.05) continue;
-    const n = byStrike.get(k)!;
-    const oi = n.callOi + n.putOi;
-    if (oi > bestOi) {
-      bestOi = oi;
-      magnet = k;
-    }
-  }
-
-  return {
-    gldSpot: spot,
-    zeroGamma,
-    callWall,
-    putWall,
-    magnet,
-    netGex: net,
-    source: "auto",
-    updatedAt: new Date().toISOString(),
-  };
-}
-
-/** Auto GEX; respects manualLock so /setgex wins until unlocked */
-export async function resolveGexState(): Promise<GexState> {
-  const stored = await loadGexState();
-  if (stored.manualLock && stored.source === "manual") {
-    // Still refresh spot for ratio if possible
-    try {
-      const g = await fetchYahooCandles("GLD", "1d", "5d");
-      return { ...stored, gldSpot: g[g.length - 1]!.c };
-    } catch {
-      return stored;
-    }
-  }
-
-  const chain = await fetchGldOptionsChain();
-  if (chain) {
-    const computed = computeGexFromChain(chain.spot, chain.rows);
-    const merged: GexState = {
-      ...stored,
-      ...computed,
-      source: "auto",
-      manualLock: false,
-      updatedAt: new Date().toISOString(),
-    };
-    // Cache auto result for fallback if next fetch fails
-    await saveGexState(merged).catch(() => {});
-    return merged;
-  }
-
-  // Fallback to last stored (manual or prior auto)
-  if (stored.zeroGamma != null || stored.source === "manual") {
-    logger.info({ source: stored.source }, "Using stored GEX (auto chain unavailable)");
-    return stored;
-  }
-
-  // Spot-only stub
-  try {
-    const g = await fetchYahooCandles("GLD", "1d", "5d");
-    return {
-      ...emptyGex(),
-      gldSpot: g[g.length - 1]!.c,
-      source: "none",
-      updatedAt: new Date().toISOString(),
-      note: "options unavailable — set /setgex",
-    };
-  } catch {
-    return stored;
-  }
-}
-
-/* ─── Structure / FRVP / LTF ──────────────────────────────────────── */
 
 type Swing = { i: number; price: number; kind: "high" | "low" };
 
@@ -575,8 +300,7 @@ function atr(candles: Candle[], n = 14): number {
   for (let i = candles.length - n; i < candles.length; i++) {
     const c = candles[i]!;
     const prev = candles[i - 1]!;
-    const tr = Math.max(c.h - c.l, Math.abs(c.h - prev.c), Math.abs(c.l - prev.c));
-    sum += tr;
+    sum += Math.max(c.h - c.l, Math.abs(c.h - prev.c), Math.abs(c.l - prev.c));
   }
   return sum / n;
 }
@@ -597,8 +321,6 @@ function rr(entry: number, stop: number, tp: number): number {
   return Math.abs(tp - entry) / risk;
 }
 
-/* ─── Main analysis ───────────────────────────────────────────────── */
-
 export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   const reasons: string[] = [];
   const layers = { structure: false, zone: false, volume: false, ltf: false };
@@ -613,15 +335,7 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   const atr30 = atr(m30, 14);
 
   const gex = await resolveGexState();
-  let gldPrice = gex.gldSpot;
-  if (gldPrice == null) {
-    try {
-      const g = await fetchYahooCandles("GLD", "1d", "5d");
-      gldPrice = g[g.length - 1]!.c;
-    } catch {
-      gldPrice = null;
-    }
-  }
+  const gldPrice = gex.gldSpot;
   const ratio = gldPrice && gldPrice > 0 ? price / gldPrice : null;
   const convert = (lvl: number | null) => (lvl != null && ratio != null ? lvl * ratio : null);
 
@@ -632,18 +346,26 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
     magnet: convert(gex.magnet),
   };
 
+  // Regime: always set when we have converted ZG (resolveGex guarantees numbers when spot works)
   let regime: GexRegime = "UNKNOWN";
   if (gexXau.zeroGamma != null) {
     if (price > gexXau.zeroGamma) {
       regime = "MEAN_REVERSION";
-      reasons.push("XAU > Zero Gamma → Fade Extremes");
+      reasons.push(`XAU ${price.toFixed(1)} > ZG ${gexXau.zeroGamma.toFixed(1)} → Fade Extremes`);
     } else {
       regime = "TREND_EXPANSION";
-      reasons.push("XAU < Zero Gamma → Trend Expansion");
+      reasons.push(`XAU ${price.toFixed(1)} < ZG ${gexXau.zeroGamma.toFixed(1)} → Trend Expansion`);
     }
-  } else {
-    reasons.push("GEX incomplete — /setgex or wait for auto options");
+  } else if (gldPrice != null) {
+    // Should be rare — treat ATM = current XAU as ZG
+    regime = "MEAN_REVERSION";
+    reasons.push("ZG proxy at spot — Fade Extremes default");
   }
+
+  if (gex.source === "auto") reasons.push("GEX live options");
+  else if (gex.source === "cached") reasons.push("GEX cached + live spot");
+  else if (gex.source === "proxy") reasons.push("GEX spot/range proxy (options offline)");
+  else if (gex.source === "manual") reasons.push("GEX manual lock");
 
   const fib = lastImpulseFib(h4.length >= 25 ? h4 : h1);
   if (fib) {
@@ -684,8 +406,8 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
 
   if (choch === "bullish" || fvgNear === "bull") layers.ltf = true;
   if (choch === "bearish" || fvgNear === "bear") layers.ltf = true;
-  if (choch) reasons.push(`${chochTf} ${choch} CHoCH/rejection`);
-  if (fvgNear) reasons.push(`${fvgNear === "bull" ? "Bull" : "Bear"} FVG reaction`);
+  if (choch) reasons.push(`${chochTf} ${choch} CHoCH`);
+  if (fvgNear) reasons.push(`${fvgNear === "bull" ? "Bull" : "Bear"} FVG`);
 
   const blockedLong =
     gexXau.callWall != null && price >= gexXau.callWall * 0.997 && price <= gexXau.callWall * 1.005;
@@ -707,11 +429,8 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
       bias = "BUY";
       entryLow = Math.min(fib.ote, fib.r618);
       entryHigh = Math.max(fib.eq, fib.r618);
-      // SL beyond 0.786 / origin + ATR buffer (not inside 0.618 noise)
-      const structural = Math.min(fib.r786, fib.origin) - atr30 * 0.35;
-      stop = structural;
-      slNote = "Below 0.786 / origin + ATR buffer";
-      // TPs
+      stop = Math.min(fib.r786, fib.origin) - atr30 * 0.35;
+      slNote = "Below 0.786 / origin + ATR";
       tp1 = regime === "MEAN_REVERSION" && frvp ? frvp.poc : fib.eq;
       tp2 = fib.impulseEnd;
       tp3 =
@@ -720,11 +439,10 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
           : frvp
             ? frvp.vah + (frvp.vah - frvp.val) * 0.5
             : fib.impulseEnd + (fib.swingHigh - fib.swingLow) * 0.25;
-      // Enforce min 1:1.5 to TP1 by widening SL if needed
       const mid = (entryLow + entryHigh) / 2;
       if (tp1 != null && stop != null && rr(mid, stop, tp1) < 1.5) {
         stop = mid - Math.abs(tp1 - mid) / 1.5;
-        slNote += " (R:R adjusted)";
+        slNote += " (R:R adj)";
       }
     }
   } else if (fib?.direction === "bearish" && (inPremium || inDeep) && !blockedShort) {
@@ -733,11 +451,9 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
       bias = "SELL";
       entryLow = Math.min(fib.eq, fib.r618);
       entryHigh = Math.max(fib.ote, fib.r618);
-      const structural = Math.max(fib.r786, fib.origin) + atr30 * 0.35;
-      stop = structural;
-      slNote = "Above 0.786 / origin + ATR buffer";
-      tp1 = regime === "MEAN_REVERSION" && frvp ? frvp.poc : fib.eq;
-      if (regime === "MEAN_REVERSION" && frvp) tp1 = frvp.val;
+      stop = Math.max(fib.r786, fib.origin) + atr30 * 0.35;
+      slNote = "Above 0.786 / origin + ATR";
+      tp1 = regime === "MEAN_REVERSION" && frvp ? frvp.val : fib.eq;
       tp2 = fib.impulseEnd;
       tp3 =
         gexXau.zeroGamma != null
@@ -750,7 +466,7 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
       const mid = (entryLow + entryHigh) / 2;
       if (tp1 != null && stop != null && rr(mid, stop, tp1) < 1.5) {
         stop = mid + Math.abs(tp1 - mid) / 1.5;
-        slNote += " (R:R adjusted)";
+        slNote += " (R:R adj)";
       }
     }
   }
@@ -762,10 +478,6 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   if (blockedShort && bias === "SELL") {
     bias = "WAIT";
     reasons.push("Blocked above Put Wall");
-  }
-  if (bias === "WAIT") {
-    if (!layers.zone) reasons.push("Outside 0.5–0.786 zone");
-    if (!layers.ltf) reasons.push("No LTF CHoCH/FVG confirmation");
   }
 
   let score = 0;
@@ -787,7 +499,7 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
     maxScore: 4,
     regime,
     price,
-    gldPrice,
+    gldPrice: gldPrice ?? null,
     ratio,
     fib,
     frvp,
@@ -821,18 +533,16 @@ export function formatConfluenceMessage(r: ConfluenceResult): string {
   const emoji = r.bias === "BUY" ? "🟢" : r.bias === "SELL" ? "🔴" : "⚪";
   const regimeLabel =
     r.regime === "MEAN_REVERSION"
-      ? "Fade Extremes (Positive GEX / above ZG)"
+      ? "Fade Extremes (above Zero Gamma)"
       : r.regime === "TREND_EXPANSION"
-        ? "Trend Expansion (below ZG)"
-        : "Unknown (set GEX)";
+        ? "Trend Expansion (below Zero Gamma)"
+        : "Regime pending spot";
 
   const lines: string[] = [
     `*XAUUSD 30M — FINAL BIAS: ${r.bias} (${r.score}/${r.maxScore} Confluence)* ${emoji}`,
     ``,
     `*GEX Regime:* ${regimeLabel}`,
-    r.gldPrice != null
-      ? `GLD $${f(r.gldPrice, 2)} · source *${r.gex.source}*${r.gex.netGex != null ? ` · NetGEX ${r.gex.netGex.toExponential(2)}` : ""}`
-      : `GEX source *${r.gex.source}*`,
+    `GLD $${f(r.gldPrice, 2)} · source *${r.gex.source}*${r.gex.note ? ` · ${r.gex.note}` : ""}`,
     `*Spot GEX→XAU:* CW ${f(r.gexXau.callWall, 1)} · ZG ${f(r.gexXau.zeroGamma, 1)} · PW ${f(r.gexXau.putWall, 1)}` +
       (r.gexXau.magnet != null ? ` · Mag ${f(r.gexXau.magnet, 1)}` : ""),
     ``,
@@ -840,7 +550,7 @@ export function formatConfluenceMessage(r: ConfluenceResult): string {
 
   if (r.fib) {
     lines.push(
-      `*Zone & Structure:* ${r.fib.direction} impulse · Fib 0.618–0.705 (${f(r.fib.r618, 1)}–${f(r.fib.ote, 1)}) · EQ ${f(r.fib.eq, 1)} · 0.786 ${f(r.fib.r786, 1)}`,
+      `*Zone & Structure:* ${r.fib.direction} · Fib 0.618–0.705 (${f(r.fib.r618, 1)}–${f(r.fib.ote, 1)}) · EQ ${f(r.fib.eq, 1)} · 0.786 ${f(r.fib.r786, 1)}`,
     );
   }
   if (r.frvp) {
@@ -868,10 +578,10 @@ export function formatConfluenceMessage(r: ConfluenceResult): string {
 
   if (r.reasons.length) {
     lines.push(``);
-    lines.push(`*Notes:* ${r.reasons.slice(0, 5).join(" · ")}`);
+    lines.push(`*Notes:* ${r.reasons.slice(0, 6).join(" · ")}`);
   }
   lines.push(``);
-  lines.push(`_${new Date(r.at).toLocaleString("en-GB", { timeZone: "Africa/Nairobi" })} EAT · spot ${f(r.price, 2)}_`);
+  lines.push(`_${new Date(r.at).toLocaleString("en-GB", { timeZone: "Africa/Nairobi" })} EAT · XAU ${f(r.price, 2)}_`);
   return lines.join("\n");
 }
 
@@ -880,7 +590,7 @@ export function parseSetGexArgs(text: string): Partial<GexState> | { error: stri
   if (!body) {
     return {
       error:
-        "Usage (GLD levels):\n/setgex spot=180 zg=178 cw=185 pw=175 magnet=182\n\nLocks manual override until you pass unlock=1",
+        "Usage (GLD levels):\n/setgex spot=180 zg=178 cw=185 pw=175 magnet=182\n\nunlock=1 clears manual lock",
     };
   }
   const out: Partial<GexState> = {};
@@ -923,3 +633,5 @@ export function parseSetGexArgs(text: string): Partial<GexState> | { error: stri
   }
   return out;
 }
+
+logger.info("XAU confluence engine loaded");
