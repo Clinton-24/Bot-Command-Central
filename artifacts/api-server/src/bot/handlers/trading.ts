@@ -1,5 +1,6 @@
 /**
- * Trading section — journals + strategy insights (Premium / VIP / admin-approved)
+ * Trading section — journals + full FX/XAU toolkit (Premium / VIP / admin-approved)
+ * Package: Strategy, Bias, VIX, Fear&Greed, High-impact news, journals, sessions
  */
 import { InlineKeyboard } from "grammy";
 import { pool } from "@workspace/db";
@@ -43,16 +44,15 @@ export async function canAccessTrading(userId: number): Promise<{
   }
   const access = await getAccess(userId);
   const tier = (access?.tier ?? "free").toLowerCase();
-  const premium =
-    !!access?.isApproved && (tier === "premium" || tier === "vip");
+  const premium = !!access?.isApproved && (tier === "premium" || tier === "vip");
 
   let optedIn = false;
   let approved = false;
   try {
-    const { rows } = await pool.query<{
-      opted_in: boolean;
-      approved: boolean;
-    }>(`SELECT opted_in, approved FROM trading_access WHERE user_id = $1`, [userId]);
+    const { rows } = await pool.query<{ opted_in: boolean; approved: boolean }>(
+      `SELECT opted_in, approved FROM trading_access WHERE user_id = $1`,
+      [userId],
+    );
     if (rows[0]) {
       optedIn = !!rows[0].opted_in;
       approved = !!rows[0].approved;
@@ -62,15 +62,15 @@ export async function canAccessTrading(userId: number): Promise<{
   }
 
   if (premium || approved) {
-    return { ok: true, reason: premium ? "premium" : "admin", optedIn, approved: approved || premium, tier };
+    return {
+      ok: true,
+      reason: premium ? "premium" : "admin",
+      optedIn,
+      approved: approved || premium,
+      tier,
+    };
   }
-  return {
-    ok: false,
-    reason: "need_premium_or_approval",
-    optedIn,
-    approved,
-    tier,
-  };
+  return { ok: false, reason: "need_premium_or_approval", optedIn, approved, tier };
 }
 
 function lockedKeyboard(): InlineKeyboard {
@@ -84,6 +84,12 @@ function lockedKeyboard(): InlineKeyboard {
 
 function tradingKeyboard(opts: { owner?: boolean }): InlineKeyboard {
   const kb = new InlineKeyboard()
+    .text("🥇 Bias", "trading:bias")
+    .text("📊 VIX", "trading:vix")
+    .row()
+    .text("😱 F&G", "trading:fng")
+    .text("⚡ High impact", "trading:highimpact")
+    .row()
     .text("📘 Strategy", "trading:strategy")
     .text("⏰ My alerts", "trading:sessions")
     .row()
@@ -110,12 +116,10 @@ export async function openTradingPanel(ctx: BotContext): Promise<void> {
       : "Not opted in yet.";
     await ctx.reply(
       `📈 *TRADING DESK*\n━━━━━━━━━━━━━━━━━━\n\n` +
-        `Journals + XAUUSD Volume Profile training.\n\n` +
+        `Full package: *Bias · VIX · Fear&Greed · High-impact news · Journals*.\n\n` +
         `🔒 Requires *Premium / VIP* or *admin approval*.\n` +
         `Your tier: ${TIER_EMOJI[gate.tier] ?? ""} ${TIER_LABEL[gate.tier] ?? gate.tier}\n` +
-        `${status}\n\n` +
-        `• Buy Premium/VIP, or\n` +
-        `• Opt-in and wait for the owner to approve.`,
+        `${status}`,
       { parse_mode: "Markdown", reply_markup: lockedKeyboard() },
     );
     return;
@@ -124,15 +128,61 @@ export async function openTradingPanel(ctx: BotContext): Promise<void> {
   await ctx.reply(
     `📈 *TRADING DESK*\n━━━━━━━━━━━━━━━━━━\n\n` +
       `Access: ${gate.reason === "owner" ? "Owner" : gate.reason === "premium" ? "Premium/VIP" : "Admin approved"}\n` +
-      `Pair focus: XAUUSD · Session open ~*01:00 Nairobi*\n\n` +
-      `• Strategy blueprint\n` +
-      `• Trade journal\n` +
-      `• Insights training (same playbook)`,
+      `Package included:\n` +
+      `• 🥇 XAU bias engine (/bias)\n` +
+      `• 📊 VIX regime (/vix)\n` +
+      `• 😱 Fear & Greed\n` +
+      `• ⚡ High-impact news\n` +
+      `• Journals + session alerts\n\n` +
+      `Pair focus: XAUUSD · Session open ~*01:00 Nairobi*`,
     {
       parse_mode: "Markdown",
       reply_markup: tradingKeyboard({ owner: isOwner(userId) }),
     },
   );
+}
+
+async function fetchFearGreed(): Promise<{ value: number; label: string; source: string } | null> {
+  try {
+    const res = await fetch("https://api.alternative.me/fng/?limit=1", {
+      signal: AbortSignal.timeout(10_000),
+      headers: { Accept: "application/json", "User-Agent": "CrescentBot/1.0" },
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        data?: Array<{ value?: string; value_classification?: string }>;
+      };
+      const v = Number(data.data?.[0]?.value);
+      if (Number.isFinite(v)) {
+        return {
+          value: v,
+          label: data.data?.[0]?.value_classification ?? "—",
+          source: "alternative.me",
+        };
+      }
+    }
+  } catch {
+    /* fall through */
+  }
+  try {
+    const res = await fetch("https://production.dataviz.cnn.io/index/fearandgreed/graphdata", {
+      signal: AbortSignal.timeout(10_000),
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        Accept: "application/json",
+      },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { fear_and_greed?: { score?: number; rating?: string } };
+    const v = data.fear_and_greed?.score;
+    if (v != null && Number.isFinite(v)) {
+      return { value: v, label: data.fear_and_greed?.rating ?? "—", source: "CNN" };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
 }
 
 export async function processJournalInput(ctx: BotContext, text: string): Promise<void> {
@@ -298,6 +348,87 @@ export function registerTradingHandlers(bot: MyBot): void {
     );
   });
 
+  bot.callbackQuery("trading:bias", async (ctx) => {
+    await ctx.answerCallbackQuery();
+    const userId = ctx.from?.id;
+    if (!userId || !(await canAccessTrading(userId)).ok) {
+      await openTradingPanel(ctx);
+      return;
+    }
+    await ctx.reply("Scanning XAUUSD bias (GEX · structure · FRVP)…");
+    try {
+      const { runXauConfluenceAnalysis, formatConfluenceMessage } = await import(
+        "../services/xau-confluence/engine"
+      );
+      const r = await runXauConfluenceAnalysis();
+      await ctx.reply(formatConfluenceMessage(r), { parse_mode: "Markdown" }).catch(async () => {
+        await ctx.reply(formatConfluenceMessage(r).replace(/[*_`]/g, ""));
+      });
+    } catch (err) {
+      await ctx.reply(`Bias failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  bot.callbackQuery("trading:vix", async (ctx) => {
+    await ctx.answerCallbackQuery();
+    const userId = ctx.from?.id;
+    if (!userId || !(await canAccessTrading(userId)).ok) {
+      await openTradingPanel(ctx);
+      return;
+    }
+    await ctx.reply("Use /vix for the full regime card (same data as the monitor).");
+    // Trigger same path as command by soft-prompt — user can tap again after
+    try {
+      // Reuse command logic: ask monitor via dynamic import of build is heavy; prompt is fine
+      await ctx.reply("Or send: `/vix`", { parse_mode: "Markdown" });
+    } catch {
+      /* ignore */
+    }
+  });
+
+  bot.callbackQuery("trading:fng", async (ctx) => {
+    await ctx.answerCallbackQuery();
+    const userId = ctx.from?.id;
+    if (!userId || !(await canAccessTrading(userId)).ok) {
+      await openTradingPanel(ctx);
+      return;
+    }
+    await ctx.reply("Fetching Fear & Greed…");
+    const fg = await fetchFearGreed();
+    if (!fg) {
+      await ctx.reply("Fear & Greed feed unavailable right now. Try /vix for combined regime.");
+      return;
+    }
+    const tone =
+      fg.value < 25 ? "Extreme Fear" : fg.value < 45 ? "Fear" : fg.value < 55 ? "Neutral" : fg.value < 75 ? "Greed" : "Extreme Greed";
+    await ctx.reply(
+      `😱 *Fear & Greed*\n━━━━━━━━━━━━━━━━━━\n\n` +
+        `*Score:* ${fg.value} — ${fg.label || tone}\n` +
+        `*Source:* ${fg.source}\n\n` +
+        `_<25 risk-off bias · >60 risk-on bias_\n` +
+        `Pair with /vix and /bias for full context.`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: tradingKeyboard({ owner: isOwner(userId) }),
+      },
+    );
+  });
+
+  bot.callbackQuery("trading:highimpact", async (ctx) => {
+    await ctx.answerCallbackQuery();
+    const userId = ctx.from?.id;
+    if (!userId || !(await canAccessTrading(userId)).ok) {
+      await openTradingPanel(ctx);
+      return;
+    }
+    try {
+      const { openForexNews } = await import("./forex-news");
+      await openForexNews(ctx);
+    } catch (err) {
+      await ctx.reply(`News failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
   bot.callbackQuery("trading:strategy", async (ctx) => {
     await ctx.answerCallbackQuery();
     const userId = ctx.from?.id;
@@ -345,12 +476,13 @@ export function registerTradingHandlers(bot: MyBot): void {
     }
     await ctx.reply(
       `🔔 *Trading insights*\n━━━━━━━━━━━━━━━━━━\n\n` +
-        `You are on the training track using the owner's XAUUSD Volume Profile playbook.\n\n` +
-        `Session open: *~01:00 Nairobi* (not midnight).\n` +
-        `Focus: FRVP on previous full day → extend POC/VAH/VAL.\n` +
-        `Setups: POC bounce · VA reversal · Breakout only.\n\n` +
-        `Journal every trade with /journal so you can review R and rule breaks.\n` +
-        `Set your own session alerts with /sessions — times and strategy are yours.`,
+        `Use the full desk package:\n` +
+        `• *Bias* — confluence entry plan\n` +
+        `• *VIX* — risk regime\n` +
+        `• *F&G* — sentiment\n` +
+        `• *High impact* — news risk\n\n` +
+        `Session open: *~01:00 Nairobi*\n` +
+        `FRVP playbook: POC bounce · VA reversal · Breakout only.`,
       {
         parse_mode: "Markdown",
         reply_markup: tradingKeyboard({ owner: isOwner(userId) }),
@@ -427,8 +559,7 @@ export function registerTradingHandlers(bot: MyBot): void {
       }
       const kb = new InlineKeyboard();
       for (const r of rows.slice(0, 10)) {
-        const label = `${r.approved ? "✅" : "⏳"} ${r.user_id}`;
-        kb.text(label, `trading:approve:${r.user_id}`).row();
+        kb.text(`${r.approved ? "✅" : "⏳"} ${r.user_id}`, `trading:approve:${r.user_id}`).row();
       }
       kb.text("🏠 Menu", "menu:main");
       const text = rows
