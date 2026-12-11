@@ -91,7 +91,6 @@ function vixBucket(vix: number | null): "lt15" | "15_20" | "20_25" | "gt25" | nu
   return "lt15";
 }
 
-/** Standard F&G band labels */
 export function fearGreedLabel(fg: number | null): string {
   if (fg == null || !Number.isFinite(fg)) return "—";
   if (fg < 25) return "Extreme Fear";
@@ -314,7 +313,6 @@ function deriveMode(vix: number | null, fg: number | null, quotes: Record<string
     return "CASH_PANIC";
   }
 
-  // Prefer VIX bands; F&G as confirmation
   if (vix != null && vix > 25) return "PANIC_RISK_OFF";
   if (fg != null && fg < 25) return "PANIC_RISK_OFF";
   if (vix != null && vix >= 20) return "CAUTION";
@@ -326,7 +324,6 @@ function deriveMode(vix: number | null, fg: number | null, quotes: Record<string
   return "NEUTRAL";
 }
 
-/** Action line uses mode + actual day moves — not always “gold buy” */
 function modeAdvice(mode: Mode, quotes: Record<string, Quote>, fgLabel: string): string {
   const goldCh = quotes.GOLD?.changePct24h;
   const spxCh = quotes.SPX?.changePct24h;
@@ -687,7 +684,8 @@ function msUntilNextNairobiHour(hour: number): number {
   return Math.max(5_000, delay);
 }
 
-export function startVixMonitor(bot: MyBot): void {
+/** Primary entry used by bot/index.ts */
+export function startVixFearGreedMonitor(bot: MyBot): void {
   if (process.env.VIX_MONITOR_DISABLED === "1" || process.env.VIX_MONITOR_DISABLED === "true") {
     logger.info("VIX monitor disabled");
     return;
@@ -721,7 +719,8 @@ export function startVixMonitor(bot: MyBot): void {
   logger.info({ everyMs, streams: marketStreamStatus() }, "VIX monitor started");
 }
 
-export function registerVixHandlers(bot: MyBot): void {
+/** Primary entry used by bot/index.ts */
+export function registerVixMonitorHandlers(bot: MyBot): void {
   bot.command("vix", async (ctx) => {
     await ctx.reply("Building regime card…");
     try {
@@ -736,3 +735,7 @@ export function registerVixHandlers(bot: MyBot): void {
     }
   });
 }
+
+// Back-compat aliases
+export const startVixMonitor = startVixFearGreedMonitor;
+export const registerVixHandlers = registerVixMonitorHandlers;
