@@ -19,10 +19,23 @@ export interface HexDraft {
   deliveryContent?: string;
 }
 
+/** Active product area that shapes Crescent's persona */
+export type CrescentFocus =
+  | "general"
+  | "shop"
+  | "forex"
+  | "trading"
+  | "cards"
+  | "social"
+  | "meetings"
+  | "secretary";
+
 export interface SessionData {
   pendingAction?: string;
   /** When true, every plain text/photo in private chat goes to Crescent until /exit or Main Menu */
   crescentMode?: boolean;
+  /** Category the user is currently in — drives Crescent agent persona */
+  crescentFocus?: CrescentFocus;
   meetingDraft?: MeetingDraft;
   hexDraft?: HexDraft;
   /** @deprecated use hexDraft.editId */
