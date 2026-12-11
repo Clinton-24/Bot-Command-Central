@@ -125,11 +125,8 @@ export function registerMenuHandlers(bot: MyBot): void {
 
       const action = ctx.session.pendingAction;
       if (ctx.session.crescentMode || action === "hexagon:input" || action === "hexagon:imagine") {
-        await handleHexagonMessage(ctx, bot);
+        await handleHexagonMessage(ctx, text);
         return;
-      }
-      if (action?.startsWith("cards:")) {
-        /* handled elsewhere */
       }
     } catch (err) {
       logger.error({ err }, "menu message middleware error");
