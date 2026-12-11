@@ -1,6 +1,6 @@
 /**
  * Telegram surface for XAUUSD multi-confluence bias engine
- * /bias · /setgex · scheduled 3+/4 alerts (deduped)
+ * Alerts only when BUY/SELL + planValid (scalper geometry) + score ≥ 3 + LTF
  */
 import type { MyBot } from "../index";
 import type { BotContext } from "../context";
@@ -60,8 +60,9 @@ async function premiumAndOwnerIds(): Promise<number[]> {
 }
 
 function alertDedupeKey(r: ConfluenceResult): string {
-  const px = Math.round(r.price / 2) * 2;
-  return `${r.bias}:${r.score}:${px}:${r.choch ?? "-"}:${r.chochTf}`;
+  const px = Math.round(r.price / 3) * 3;
+  const entry = r.entryLow != null ? Math.round(r.entryLow) : 0;
+  return `${r.bias}:${r.score}:${px}:${entry}`;
 }
 
 async function broadcast(bot: MyBot, text: string): Promise<void> {
@@ -76,11 +77,24 @@ async function broadcast(bot: MyBot, text: string): Promise<void> {
 async function runScheduledScan(bot: MyBot): Promise<void> {
   try {
     const r = await runXauConfluenceAnalysis();
-    const high = r.score >= 3 && (r.bias === "BUY" || r.bias === "SELL") && r.layers.ltf;
+    // Only alert on executable scalp plans
+    const high =
+      r.planValid &&
+      r.score >= 3 &&
+      (r.bias === "BUY" || r.bias === "SELL") &&
+      r.layers.ltf &&
+      r.entryLow != null &&
+      r.stop != null &&
+      r.tp1 != null;
+
     if (!high) {
-      logger.info({ bias: r.bias, score: r.score }, "XAU bias scan — no alert");
+      logger.info(
+        { bias: r.bias, score: r.score, planValid: r.planValid },
+        "XAU bias scan — no alert",
+      );
       return;
     }
+
     const key = alertDedupeKey(r);
     const now = Date.now();
     if (key === lastAlertKey && now - lastAlertAt < 45 * 60_000) {
@@ -89,8 +103,8 @@ async function runScheduledScan(bot: MyBot): Promise<void> {
     }
     lastAlertKey = key;
     lastAlertAt = now;
-    await broadcast(bot, `🚨 *HIGH CONFLUENCE SETUP*\n\n` + formatConfluenceMessage(r));
-    logger.info({ key, score: r.score, bias: r.bias }, "XAU bias alert sent");
+    await broadcast(bot, `🚨 *SCALP SETUP — ${r.bias}*\n\n` + formatConfluenceMessage(r));
+    logger.info({ key, score: r.score, bias: r.bias }, "XAU scalp alert sent");
   } catch (err) {
     logger.error({ err }, "XAU bias scheduled scan failed");
   }
@@ -117,7 +131,7 @@ export function registerXauBiasHandlers(bot: MyBot): void {
       await ctx.reply("XAU bias is for Premium / VIP (or owner). Use /plans.");
       return;
     }
-    await ctx.reply("Scanning XAUUSD — GEX · structure · FRVP · 15m CHoCH…");
+    await ctx.reply("Scanning XAUUSD scalp setup…");
     try {
       const r = await runXauConfluenceAnalysis();
       await ctx.reply(formatConfluenceMessage(r), { parse_mode: "Markdown" }).catch(async () => {
@@ -163,8 +177,7 @@ export function registerXauBiasHandlers(bot: MyBot): void {
       `✅ GEX saved\n\n` +
         `spot=${next.gldSpot ?? "—"} zg=${next.zeroGamma ?? "—"}\n` +
         `cw=${next.callWall ?? "—"} pw=${next.putWall ?? "—"} magnet=${next.magnet ?? "—"}\n` +
-        `manualLock=${next.manualLock ? "ON (auto will not overwrite)" : "OFF"}\n\n` +
-        `XAU conversion uses live XAU/GLD ratio on every /bias.`,
+        `manualLock=${next.manualLock ? "ON" : "OFF"}`,
     );
   });
 }

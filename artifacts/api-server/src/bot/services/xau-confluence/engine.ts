@@ -1,6 +1,6 @@
 /**
- * XAUUSD multi-confluence bias + trade-plan engine
- * Structure uses *significant* impulse legs only (min range filter).
+ * XAUUSD multi-confluence bias + *scalper* trade-plan engine
+ * Plans must have valid geometry: SL outside entry, TP1 ≥ 1.5R, price near entry.
  */
 import { logger } from "../../../lib/logger";
 import {
@@ -63,6 +63,7 @@ export type ConfluenceResult = {
   rr2: number | null;
   rr3: number | null;
   slNote: string;
+  planValid: boolean;
   reasons: string[];
   layers: { structure: boolean; zone: boolean; volume: boolean; ltf: boolean };
   at: string;
@@ -204,10 +205,6 @@ function atr(candles: Candle[], n = 14): number {
   return sum / n;
 }
 
-/**
- * Active impulse = most recent *significant* alternating swing leg.
- * Min range: max(1.2% of price, 2.5× ATR) — kills micro-swing SELL spam.
- */
 function lastImpulseFib(candles: Candle[]): FibLevels | null {
   if (candles.length < 30) return null;
   const price = candles[candles.length - 1]!.c;
@@ -238,7 +235,6 @@ function lastImpulseFib(candles: Candle[]): FibLevels | null {
   }
 
   if (!legs.length) {
-    // Largest recent alternating leg as weak fallback
     const tmp: Leg[] = [];
     for (let i = zz.length - 1; i >= 1 && tmp.length < 8; i--) {
       const end = zz[i]!;
@@ -393,6 +389,183 @@ function rr(entry: number, stop: number, tp: number): number {
   return Math.abs(tp - entry) / risk;
 }
 
+/** Scalper plan: tight entry around price, SL outside, TP1 = 1.5–2R */
+function buildScalpPlan(opts: {
+  side: "BUY" | "SELL";
+  price: number;
+  fib: FibLevels;
+  frvp: FrvpLevels | null;
+  atr: number;
+  gexXau: { zeroGamma: number | null; callWall: number | null; putWall: number | null };
+  regime: GexRegime;
+}): {
+  entryLow: number;
+  entryHigh: number;
+  stop: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
+  slNote: string;
+  valid: boolean;
+  failReason?: string;
+} {
+  const { side, price, fib, frvp, atr: a, gexXau, regime } = opts;
+
+  // Risk band for scalpers on XAU: ~8–18 pts typical, driven by ATR
+  const risk = Math.max(8, Math.min(18, a * 0.55));
+  const entryHalf = Math.max(3, Math.min(8, a * 0.25)); // tight zone around reaction
+
+  // Anchor entry near where price is reacting (not the entire OTE→EQ band)
+  let anchor = price;
+  if (side === "BUY") {
+    const candidates = [fib.ote, fib.r618, fib.eq, frvp?.val, frvp?.poc].filter(
+      (x): x is number => x != null && Number.isFinite(x),
+    );
+    // Prefer nearest structural support at or below price
+    const below = candidates.filter((c) => c <= price + 2).sort((x, y) => y - x);
+    if (below[0] != null) anchor = below[0];
+  } else {
+    const candidates = [fib.ote, fib.r618, fib.eq, frvp?.vah, frvp?.poc].filter(
+      (x): x is number => x != null && Number.isFinite(x),
+    );
+    const above = candidates.filter((c) => c >= price - 2).sort((x, y) => x - y);
+    if (above[0] != null) anchor = above[0];
+  }
+
+  let entryLow = anchor - entryHalf;
+  let entryHigh = anchor + entryHalf;
+  // Keep entry inside the structural discount/premium band
+  if (side === "BUY") {
+    entryLow = Math.max(entryLow, Math.min(fib.r786, fib.ote) - 2);
+    entryHigh = Math.min(entryHigh, fib.eq + 2);
+  } else {
+    entryHigh = Math.min(entryHigh, Math.max(fib.r786, fib.ote) + 2);
+    entryLow = Math.max(entryLow, fib.eq - 2);
+  }
+  if (entryLow > entryHigh) {
+    const mid = (entryLow + entryHigh) / 2;
+    entryLow = mid - entryHalf;
+    entryHigh = mid + entryHalf;
+  }
+
+  const entryMid = (entryLow + entryHigh) / 2;
+
+  let stop: number;
+  let slNote: string;
+  if (side === "BUY") {
+    // SL below entry AND below 0.786 / local structure
+    const structural = Math.min(fib.r786, fib.origin) - Math.max(2, a * 0.15);
+    stop = Math.min(entryLow - risk, structural);
+    // Hard rule: SL must be strictly below entryLow
+    if (stop >= entryLow) stop = entryLow - risk;
+    slNote = `Below entry · risk ~${risk.toFixed(0)} pts`;
+  } else {
+    const structural = Math.max(fib.r786, fib.origin) + Math.max(2, a * 0.15);
+    stop = Math.max(entryHigh + risk, structural);
+    if (stop <= entryHigh) stop = entryHigh + risk;
+    slNote = `Above entry · risk ~${risk.toFixed(0)} pts`;
+  }
+
+  const riskPts = Math.abs(entryMid - stop);
+
+  // TP1: scalp 1.6R (primary)
+  let tp1 = side === "BUY" ? entryMid + riskPts * 1.6 : entryMid - riskPts * 1.6;
+
+  // TP2: next structure (EQ / POC / opposing VA)
+  let tp2: number;
+  if (side === "BUY") {
+    tp2 = frvp && regime === "MEAN_REVERSION" ? Math.max(frvp.poc, fib.eq) : fib.eq;
+    if (tp2 <= entryMid + riskPts) tp2 = entryMid + riskPts * 2.5;
+    // Cap TP2 for scalpers: max ~3.5R unless impulse end is closer
+    const cap = entryMid + riskPts * 3.5;
+    const impulse = fib.impulseEnd;
+    tp2 = Math.min(Math.max(tp2, entryMid + riskPts * 2.2), Math.max(cap, Math.min(impulse, entryMid + riskPts * 5)));
+  } else {
+    tp2 = frvp && regime === "MEAN_REVERSION" ? Math.min(frvp.poc, fib.eq) : fib.eq;
+    if (tp2 >= entryMid - riskPts) tp2 = entryMid - riskPts * 2.5;
+    const cap = entryMid - riskPts * 3.5;
+    const impulse = fib.impulseEnd;
+    tp2 = Math.max(Math.min(tp2, entryMid - riskPts * 2.2), Math.min(cap, Math.max(impulse, entryMid - riskPts * 5)));
+  }
+
+  // TP3: impulse extreme or GEX wall (runner — optional)
+  let tp3: number;
+  if (side === "BUY") {
+    tp3 = gexXau.callWall != null && gexXau.callWall > tp2 ? gexXau.callWall : fib.impulseEnd;
+    if (tp3 <= tp2) tp3 = tp2 + riskPts;
+  } else {
+    tp3 =
+      gexXau.putWall != null && gexXau.putWall < tp2
+        ? gexXau.putWall
+        : gexXau.zeroGamma != null && gexXau.zeroGamma < tp2
+          ? gexXau.zeroGamma
+          : fib.impulseEnd;
+    if (tp3 >= tp2) tp3 = tp2 - riskPts;
+  }
+
+  // Geometry validation
+  if (side === "BUY") {
+    if (!(stop < entryLow && entryLow < entryHigh && tp1 > entryHigh)) {
+      return {
+        entryLow,
+        entryHigh,
+        stop,
+        tp1,
+        tp2,
+        tp3,
+        slNote,
+        valid: false,
+        failReason: "BUY geometry invalid (SL/entry/TP order)",
+      };
+    }
+  } else if (!(stop > entryHigh && entryLow < entryHigh && tp1 < entryLow)) {
+    return {
+      entryLow,
+      entryHigh,
+      stop,
+      tp1,
+      tp2,
+      tp3,
+      slNote,
+      valid: false,
+      failReason: "SELL geometry invalid (SL/entry/TP order)",
+    };
+  }
+
+  if (rr(entryMid, stop, tp1) < 1.4) {
+    return {
+      entryLow,
+      entryHigh,
+      stop,
+      tp1,
+      tp2,
+      tp3,
+      slNote,
+      valid: false,
+      failReason: "TP1 R:R < 1.4",
+    };
+  }
+
+  // Price must be near the entry zone (scalper can actually take it now)
+  const nearEntry =
+    price >= entryLow - risk * 0.35 && price <= entryHigh + risk * 0.35;
+  if (!nearEntry) {
+    return {
+      entryLow,
+      entryHigh,
+      stop,
+      tp1,
+      tp2,
+      tp3,
+      slNote,
+      valid: false,
+      failReason: `Price ${price.toFixed(1)} not near entry ${entryLow.toFixed(1)}–${entryHigh.toFixed(1)}`,
+    };
+  }
+
+  return { entryLow, entryHigh, stop, tp1, tp2, tp3, slNote, valid: true };
+}
+
 export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   const reasons: string[] = [];
   const layers = { structure: false, zone: false, volume: false, ltf: false };
@@ -405,7 +578,6 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   const h4 = resample4h(h1);
   const price = m30[m30.length - 1]!.c;
   const atr30 = atr(m30, 14);
-  const atr4h = atr(h4.length >= 20 ? h4 : h1, 14);
 
   const gex = await resolveGexState();
   const gldPrice = gex.gldSpot;
@@ -432,7 +604,7 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
 
   if (gex.source === "auto") reasons.push("GEX live options");
   else if (gex.source === "cached") reasons.push("GEX cached + live spot");
-  else if (gex.source === "proxy") reasons.push("GEX proxy (options offline — walls approximate)");
+  else if (gex.source === "proxy") reasons.push("GEX proxy (options offline)");
   else if (gex.source === "manual") reasons.push("GEX manual");
 
   const fib = lastImpulseFib(h4.length >= 40 ? h4 : h1);
@@ -442,7 +614,7 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
       `Impulse ${fib.direction} ${fib.swingLow.toFixed(1)}–${fib.swingHigh.toFixed(1)} (${fib.rangePts.toFixed(0)} pts)`,
     );
   } else {
-    reasons.push("No significant HTF impulse (min ~1.2% / 2.5 ATR)");
+    reasons.push("No significant HTF impulse");
   }
 
   const frvp = fib ? computeFrvp(h4.length >= 20 ? h4 : h1, fib.swingLow, fib.swingHigh) : null;
@@ -457,17 +629,14 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   let inDiscount = false;
   let inPremium = false;
   let inCore = false;
-  let inDeep = false;
   if (fib) {
     if (fib.direction === "bullish") {
       inCore = inBand(price, fib.ote, fib.eq) || nearLevel(price, fib.r618, 0.12);
-      inDeep = inBand(price, fib.r786, fib.ote);
-      inDiscount = inCore || inDeep;
+      inDiscount = inCore || inBand(price, fib.r786, fib.ote);
       if (inDiscount) layers.zone = true;
     } else {
       inCore = inBand(price, fib.eq, fib.ote) || nearLevel(price, fib.r618, 0.12);
-      inDeep = inBand(price, fib.ote, fib.r786);
-      inPremium = inCore || inDeep;
+      inPremium = inCore || inBand(price, fib.ote, fib.r786);
       if (inPremium) layers.zone = true;
     }
   }
@@ -497,6 +666,7 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   let tp2: number | null = null;
   let tp3: number | null = null;
   let slNote = "";
+  let planValid = false;
 
   const bullLtf = choch === "bullish" || fvgNear === "bull";
   const bearLtf = choch === "bearish" || fvgNear === "bear";
@@ -504,62 +674,65 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   if (fib?.direction === "bullish" && inDiscount && !blockedLong) {
     const ok = inCore ? bullLtf || (layers.volume && !bearLtf) : bullLtf;
     if (ok) {
-      bias = "BUY";
-      entryLow = Math.min(fib.ote, fib.r618);
-      entryHigh = Math.max(fib.eq, fib.r618);
-      if (entryLow > entryHigh) {
-        const t = entryLow;
-        entryLow = entryHigh;
-        entryHigh = t;
-      }
-      stop = Math.min(fib.r786, fib.origin) - Math.max(atr30 * 0.35, atr4h * 0.15);
-      slNote = "Beyond 0.786 / origin + ATR";
-      const mid = (entryLow + entryHigh) / 2;
-      tp1 = frvp && regime === "MEAN_REVERSION" ? frvp.poc : fib.eq;
-      if (tp1 <= mid) tp1 = fib.eq > mid ? fib.eq : mid + atr30;
-      tp2 = fib.impulseEnd;
-      if (tp2 <= mid) tp2 = mid + atr30 * 2;
-      tp3 =
-        gexXau.callWall != null && gexXau.callWall > tp2
-          ? gexXau.callWall
-          : tp2 + Math.max(atr30, fib.rangePts * 0.15);
-      if (rr(mid, stop, tp1) < 1.5) {
-        stop = mid - Math.abs(tp1 - mid) / 1.5;
-        slNote += " (R:R adj)";
+      const plan = buildScalpPlan({
+        side: "BUY",
+        price,
+        fib,
+        frvp,
+        atr: atr30,
+        gexXau,
+        regime,
+      });
+      if (plan.valid) {
+        bias = "BUY";
+        entryLow = plan.entryLow;
+        entryHigh = plan.entryHigh;
+        stop = plan.stop;
+        tp1 = plan.tp1;
+        tp2 = plan.tp2;
+        tp3 = plan.tp3;
+        slNote = plan.slNote;
+        planValid = true;
+      } else {
+        reasons.push(`BUY setup rejected — ${plan.failReason}`);
       }
     }
   } else if (fib?.direction === "bearish" && inPremium && !blockedShort) {
     const ok = inCore ? bearLtf || (layers.volume && !bullLtf) : bearLtf;
     if (ok) {
-      bias = "SELL";
-      entryLow = Math.min(fib.eq, fib.r618);
-      entryHigh = Math.max(fib.ote, fib.r618);
-      stop = Math.max(fib.r786, fib.origin) + Math.max(atr30 * 0.35, atr4h * 0.15);
-      slNote = "Beyond 0.786 / origin + ATR";
-      const mid = (entryLow + entryHigh) / 2;
-      tp1 = frvp && regime === "MEAN_REVERSION" ? frvp.val : fib.eq;
-      if (tp1 >= mid) tp1 = fib.eq < mid ? fib.eq : mid - atr30;
-      tp2 = fib.impulseEnd;
-      if (tp2 >= mid) tp2 = mid - atr30 * 2;
-      tp3 =
-        gexXau.putWall != null && gexXau.putWall < tp2
-          ? gexXau.putWall
-          : gexXau.zeroGamma != null && gexXau.zeroGamma < mid
-            ? gexXau.zeroGamma
-            : tp2 - Math.max(atr30, fib.rangePts * 0.15);
-      if (rr(mid, stop, tp1) < 1.5) {
-        stop = mid + Math.abs(tp1 - mid) / 1.5;
-        slNote += " (R:R adj)";
+      const plan = buildScalpPlan({
+        side: "SELL",
+        price,
+        fib,
+        frvp,
+        atr: atr30,
+        gexXau,
+        regime,
+      });
+      if (plan.valid) {
+        bias = "SELL";
+        entryLow = plan.entryLow;
+        entryHigh = plan.entryHigh;
+        stop = plan.stop;
+        tp1 = plan.tp1;
+        tp2 = plan.tp2;
+        tp3 = plan.tp3;
+        slNote = plan.slNote;
+        planValid = true;
+      } else {
+        reasons.push(`SELL setup rejected — ${plan.failReason}`);
       }
     }
   }
 
   if (blockedLong && bias === "BUY") {
     bias = "WAIT";
+    planValid = false;
     reasons.push("Blocked under Call Wall");
   }
   if (blockedShort && bias === "SELL") {
     bias = "WAIT";
+    planValid = false;
     reasons.push("Blocked above Put Wall");
   }
 
@@ -577,23 +750,10 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   if (bias === "WAIT" && score > 2 && !layers.ltf) score = Math.min(score, 2);
 
   const midEntry =
-    entryLow != null && entryHigh != null ? (entryLow + entryHigh) / 2 : entryLow ?? entryHigh;
-  let rr1 = midEntry != null && stop != null && tp1 != null ? rr(midEntry, stop, tp1) : null;
-  let rr2 = midEntry != null && stop != null && tp2 != null ? rr(midEntry, stop, tp2) : null;
-  let rr3 = midEntry != null && stop != null && tp3 != null ? rr(midEntry, stop, tp3) : null;
-
-  if (bias === "BUY" && midEntry != null && tp1 != null && tp1 <= midEntry) {
-    bias = "WAIT";
-    entryLow = entryHigh = stop = tp1 = tp2 = tp3 = null;
-    rr1 = rr2 = rr3 = null;
-    reasons.push("Plan discarded — TP not above entry");
-  }
-  if (bias === "SELL" && midEntry != null && tp1 != null && tp1 >= midEntry) {
-    bias = "WAIT";
-    entryLow = entryHigh = stop = tp1 = tp2 = tp3 = null;
-    rr1 = rr2 = rr3 = null;
-    reasons.push("Plan discarded — TP not below entry");
-  }
+    entryLow != null && entryHigh != null ? (entryLow + entryHigh) / 2 : null;
+  const rr1 = midEntry != null && stop != null && tp1 != null ? rr(midEntry, stop, tp1) : null;
+  const rr2 = midEntry != null && stop != null && tp2 != null ? rr(midEntry, stop, tp2) : null;
+  const rr3 = midEntry != null && stop != null && tp3 != null ? rr(midEntry, stop, tp3) : null;
 
   return {
     bias,
@@ -620,6 +780,7 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
     rr2,
     rr3,
     slNote,
+    planValid,
     reasons,
     layers,
     at: new Date().toISOString(),
@@ -641,18 +802,17 @@ export function formatConfluenceMessage(r: ConfluenceResult): string {
         : "Regime pending";
 
   const lines: string[] = [
-    `*XAUUSD 30M — FINAL BIAS: ${r.bias} (${r.score}/${r.maxScore} Confluence)* ${emoji}`,
+    `*XAUUSD SCALP — FINAL BIAS: ${r.bias} (${r.score}/${r.maxScore})* ${emoji}`,
     ``,
     `*GEX Regime:* ${regimeLabel}`,
     `GLD $${f(r.gldPrice, 2)} · source *${r.gex.source}*${r.gex.note ? ` · ${r.gex.note}` : ""}`,
-    `*Spot GEX→XAU:* CW ${f(r.gexXau.callWall, 1)} · ZG ${f(r.gexXau.zeroGamma, 1)} · PW ${f(r.gexXau.putWall, 1)}` +
-      (r.gexXau.magnet != null ? ` · Mag ${f(r.gexXau.magnet, 1)}` : ""),
+    `*GEX→XAU:* CW ${f(r.gexXau.callWall, 1)} · ZG ${f(r.gexXau.zeroGamma, 1)} · PW ${f(r.gexXau.putWall, 1)}`,
     ``,
   ];
 
   if (r.fib) {
     lines.push(
-      `*Zone & Structure:* ${r.fib.direction} leg ${f(r.fib.swingLow, 1)}→${f(r.fib.swingHigh, 1)} (${f(r.fib.rangePts, 0)} pts)`,
+      `*Structure:* ${r.fib.direction} leg ${f(r.fib.swingLow, 1)}→${f(r.fib.swingHigh, 1)} (${f(r.fib.rangePts, 0)} pts)`,
     );
     lines.push(
       `Fib 0.5 ${f(r.fib.eq, 1)} · 0.618 ${f(r.fib.r618, 1)} · OTE ${f(r.fib.ote, 1)} · 0.786 ${f(r.fib.r786, 1)}`,
@@ -670,15 +830,16 @@ export function formatConfluenceMessage(r: ConfluenceResult): string {
   );
   lines.push(``);
 
-  if (r.bias !== "WAIT" && r.entryLow != null && r.entryHigh != null) {
-    lines.push(`*TRADE PLAN — ${r.bias} XAUUSD*`);
-    lines.push(`• *Entry Zone:* ${f(r.entryLow, 1)} – ${f(r.entryHigh, 1)}`);
-    lines.push(`• *Stop Loss:* ${f(r.stop, 1)}${r.slNote ? ` _(${r.slNote})_` : ""}`);
-    lines.push(`• *TP1:* ${f(r.tp1, 1)}${r.rr1 != null ? ` _(R:R ${r.rr1.toFixed(2)})_` : ""}`);
-    lines.push(`• *TP2:* ${f(r.tp2, 1)}${r.rr2 != null ? ` _(R:R ${r.rr2.toFixed(2)})_` : ""}`);
-    lines.push(`• *TP3:* ${f(r.tp3, 1)}${r.rr3 != null ? ` _(R:R ${r.rr3.toFixed(2)})_` : ""}`);
+  if (r.bias !== "WAIT" && r.planValid && r.entryLow != null && r.entryHigh != null) {
+    lines.push(`*SCALP PLAN — ${r.bias} XAUUSD*`);
+    lines.push(`• *Entry:* ${f(r.entryLow, 1)} – ${f(r.entryHigh, 1)}`);
+    lines.push(`• *SL:* ${f(r.stop, 1)}${r.slNote ? ` _(${r.slNote})_` : ""}`);
+    lines.push(`• *TP1 (scalp):* ${f(r.tp1, 1)}${r.rr1 != null ? ` · R:R ${r.rr1.toFixed(2)}` : ""}`);
+    lines.push(`• *TP2:* ${f(r.tp2, 1)}${r.rr2 != null ? ` · R:R ${r.rr2.toFixed(2)}` : ""}`);
+    lines.push(`• *TP3 (runner):* ${f(r.tp3, 1)}${r.rr3 != null ? ` · R:R ${r.rr3.toFixed(2)}` : ""}`);
+    lines.push(`_Take TP1, move SL to BE, trail runner._`);
   } else {
-    lines.push(`*TRADE PLAN:* No valid entry — *WAIT*`);
+    lines.push(`*TRADE PLAN:* No valid scalp entry — *WAIT*`);
   }
 
   if (r.reasons.length) {
@@ -739,4 +900,4 @@ export function parseSetGexArgs(text: string): Partial<GexState> | { error: stri
   return out;
 }
 
-logger.info("XAU confluence engine loaded");
+logger.info("XAU confluence engine loaded (scalper plans)");
