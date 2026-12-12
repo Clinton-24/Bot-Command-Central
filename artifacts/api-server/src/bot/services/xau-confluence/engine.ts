@@ -2,6 +2,7 @@
  * XAUUSD multi-confluence bias + *scalper* trade-plan engine
  * Plans must have valid geometry: SL outside entry, TP1 ≥ 1.5R, price near entry.
  * Supports BUY (discount) and SELL (premium / counter-trend on bull leg).
+ * Signal grades: A (auto-alert) / B / C / NONE
  */
 import { logger } from "../../../lib/logger";
 import {
@@ -10,8 +11,11 @@ import {
   saveGexState,
   type GexState,
 } from "./gex";
+import { computeSignalGrade, type SignalGrade } from "./grade";
 
 export type { GexState };
+export type { SignalGrade };
+export { computeSignalGrade };
 export { loadGexState, saveGexState, resolveGexState };
 
 export type Bias = "BUY" | "SELL" | "WAIT";
@@ -65,6 +69,8 @@ export type ConfluenceResult = {
   rr3: number | null;
   slNote: string;
   planValid: boolean;
+  grade: SignalGrade;
+  gradeReasons: string[];
   reasons: string[];
   layers: { structure: boolean; zone: boolean; volume: boolean; ltf: boolean };
   at: string;
@@ -211,13 +217,10 @@ function lastImpulseFib(candles: Candle[]): FibLevels | null {
   const price = candles[candles.length - 1]!.c;
   const atrVal = atr(candles, 14);
   const minRange = Math.max(price * 0.01, atrVal * 2.0);
-
   const zz = zigzag(detectSwings(candles, 3, 3));
   if (zz.length < 2) return null;
-
   type Leg = { start: Swing; end: Swing; range: number; direction: "bullish" | "bearish" };
   const legs: Leg[] = [];
-
   for (let i = zz.length - 1; i >= 1; i--) {
     const end = zz[i]!;
     const start = zz[i - 1]!;
@@ -234,7 +237,6 @@ function lastImpulseFib(candles: Candle[]): FibLevels | null {
             : "bearish";
     legs.push({ start, end, range, direction });
   }
-
   if (!legs.length) {
     const tmp: Leg[] = [];
     for (let i = zz.length - 1; i >= 1 && tmp.length < 8; i--) {
@@ -249,10 +251,7 @@ function lastImpulseFib(candles: Candle[]): FibLevels | null {
     tmp.sort((a, b) => b.range - a.range);
     if (tmp[0] && tmp[0].range >= minRange * 0.65) legs.push(tmp[0]);
   }
-
   if (!legs.length) return null;
-
-  // Prefer most recent leg that still contains price; allow recent bear legs to win
   let chosen = legs[0]!;
   for (const leg of legs) {
     const hi = Math.max(leg.start.price, leg.end.price);
@@ -263,17 +262,14 @@ function lastImpulseFib(candles: Candle[]): FibLevels | null {
       break;
     }
   }
-
   const high = Math.max(chosen.start.price, chosen.end.price);
   const low = Math.min(chosen.start.price, chosen.end.price);
   const range = high - low;
   if (range <= 0) return null;
-
   const direction = chosen.direction;
   const impulseEnd = direction === "bullish" ? high : low;
   const origin = direction === "bullish" ? low : high;
   const level = (r: number) => (direction === "bullish" ? impulseEnd - range * r : impulseEnd + range * r);
-
   return {
     origin,
     eq: level(0.5),
@@ -413,7 +409,6 @@ function buildScalpPlan(opts: {
   const { side, price, fib, frvp, atr: a, gexXau, regime } = opts;
   const risk = Math.max(8, Math.min(18, a * 0.55));
   const entryHalf = Math.max(3, Math.min(8, a * 0.25));
-
   let anchor = price;
   if (side === "BUY") {
     const candidates = [fib.ote, fib.r618, fib.eq, frvp?.val, frvp?.poc].filter(
@@ -429,7 +424,6 @@ function buildScalpPlan(opts: {
     if (above[0] != null) anchor = above[0];
     else anchor = price;
   }
-
   let entryLow = anchor - entryHalf;
   let entryHigh = anchor + entryHalf;
   if (entryLow > entryHigh) {
@@ -437,9 +431,7 @@ function buildScalpPlan(opts: {
     entryLow = mid - entryHalf;
     entryHigh = mid + entryHalf;
   }
-
   const entryMid = (entryLow + entryHigh) / 2;
-
   let stop: number;
   let slNote: string;
   if (side === "BUY") {
@@ -449,10 +441,8 @@ function buildScalpPlan(opts: {
     stop = entryHigh + risk;
     slNote = `Above entry · risk ~${risk.toFixed(0)} pts`;
   }
-
   const riskPts = Math.abs(entryMid - stop);
   let tp1 = side === "BUY" ? entryMid + riskPts * 1.6 : entryMid - riskPts * 1.6;
-
   let tp2: number;
   if (side === "BUY") {
     tp2 = entryMid + riskPts * 2.5;
@@ -461,7 +451,6 @@ function buildScalpPlan(opts: {
     tp2 = entryMid - riskPts * 2.5;
     if (fib.eq < entryMid) tp2 = Math.min(tp2, Math.max(fib.eq, entryMid - riskPts * 3.5));
   }
-
   let tp3: number;
   if (side === "BUY") {
     tp3 = gexXau.callWall != null && gexXau.callWall > tp2 ? gexXau.callWall : entryMid + riskPts * 4;
@@ -473,7 +462,6 @@ function buildScalpPlan(opts: {
         : entryMid - riskPts * 4;
     if (tp3 >= tp2) tp3 = tp2 - riskPts;
   }
-
   if (side === "BUY") {
     if (!(stop < entryLow && entryLow < entryHigh && tp1 > entryHigh)) {
       return { entryLow, entryHigh, stop, tp1, tp2, tp3, slNote, valid: false, failReason: "BUY geometry invalid" };
@@ -481,11 +469,9 @@ function buildScalpPlan(opts: {
   } else if (!(stop > entryHigh && entryLow < entryHigh && tp1 < entryLow)) {
     return { entryLow, entryHigh, stop, tp1, tp2, tp3, slNote, valid: false, failReason: "SELL geometry invalid" };
   }
-
   if (rr(entryMid, stop, tp1) < 1.4) {
     return { entryLow, entryHigh, stop, tp1, tp2, tp3, slNote, valid: false, failReason: "TP1 R:R < 1.4" };
   }
-
   const nearEntry = price >= entryLow - risk * 0.4 && price <= entryHigh + risk * 0.4;
   if (!nearEntry) {
     return {
@@ -500,7 +486,6 @@ function buildScalpPlan(opts: {
       failReason: `Price ${price.toFixed(1)} not near entry ${entryLow.toFixed(1)}–${entryHigh.toFixed(1)}`,
     };
   }
-
   return { entryLow, entryHigh, stop, tp1, tp2, tp3, slNote, valid: true };
 }
 
@@ -630,7 +615,6 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
     return true;
   };
 
-  // BUY: bull leg discount + bull LTF
   if (fib && !blockedLong && bullLtf && fib.direction === "bullish" && inDiscount) {
     applyPlan(
       "BUY",
@@ -638,7 +622,6 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
     );
   }
 
-  // SELL: bear leg premium + bear LTF
   if (bias === "WAIT" && fib && !blockedShort && bearLtf && fib.direction === "bearish" && inPremium) {
     applyPlan(
       "SELL",
@@ -646,7 +629,6 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
     );
   }
 
-  // Counter-trend SELL: larger bull structure but price in upper half + bear LTF
   if (bias === "WAIT" && fib && !blockedShort && bearLtf && fib.direction === "bullish" && price >= fib.eq) {
     reasons.push("Counter-trend SELL: premium of bull leg + bear LTF");
     layers.zone = true;
@@ -686,6 +668,20 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
   const rr2 = midEntry != null && stop != null && tp2 != null ? rr(midEntry, stop, tp2) : null;
   const rr3 = midEntry != null && stop != null && tp3 != null ? rr(midEntry, stop, tp3) : null;
 
+  const gradeResult = computeSignalGrade({
+    bias,
+    score,
+    planValid,
+    layers,
+    choch,
+    price,
+    entryLow,
+    entryHigh,
+    stop,
+    rr1,
+    gexSource: gex.source,
+  });
+
   return {
     bias,
     score,
@@ -712,6 +708,8 @@ export async function runXauConfluenceAnalysis(): Promise<ConfluenceResult> {
     rr3,
     slNote,
     planValid,
+    grade: gradeResult.grade,
+    gradeReasons: gradeResult.gradeReasons,
     reasons,
     layers,
     at: new Date().toISOString(),
@@ -734,6 +732,7 @@ export function formatConfluenceMessage(r: ConfluenceResult): string {
 
   const lines: string[] = [
     `*XAUUSD SCALP — FINAL BIAS: ${r.bias} (${r.score}/${r.maxScore})* ${emoji}`,
+    `*Signal grade:* ${r.grade === "A" ? "🅰 A-GRADE" : r.grade === "B" ? "🅱 B-GRADE" : r.grade === "C" ? "🅲 C-GRADE" : "—"}`,
     ``,
     `*GEX Regime:* ${regimeLabel}`,
     `GLD $${f(r.gldPrice, 2)} · source *${r.gex.source}*${r.gex.note ? ` · ${r.gex.note}` : ""}`,
@@ -773,9 +772,10 @@ export function formatConfluenceMessage(r: ConfluenceResult): string {
     lines.push(`*TRADE PLAN:* No valid scalp entry — *WAIT*`);
   }
 
-  if (r.reasons.length) {
+  if (r.reasons.length || r.gradeReasons?.length) {
     lines.push(``);
-    lines.push(`*Notes:* ${r.reasons.slice(0, 7).join(" · ")}`);
+    if (r.gradeReasons?.length) lines.push(`*Grade notes:* ${r.gradeReasons.slice(0, 5).join(" · ")}`);
+    if (r.reasons.length) lines.push(`*Notes:* ${r.reasons.slice(0, 7).join(" · ")}`);
   }
   lines.push(``);
   lines.push(`_${new Date(r.at).toLocaleString("en-GB", { timeZone: "Africa/Nairobi" })} EAT · XAU ${f(r.price, 2)}_`);
@@ -831,4 +831,4 @@ export function parseSetGexArgs(text: string): Partial<GexState> | { error: stri
   return out;
 }
 
-logger.info("XAU confluence engine loaded (scalper + dual direction)");
+logger.info("XAU confluence engine loaded (scalper + A-grade filter)");
