@@ -1,6 +1,6 @@
 /**
  * Telegram surface for XAUUSD multi-confluence bias engine
- * Alerts only when BUY/SELL + planValid (scalper geometry) + score ≥ 3 + LTF
+ * Auto-alerts only on A-grade (strict filter). /bias still shows A/B/C/NONE.
  */
 import type { MyBot } from "../index";
 import type { BotContext } from "../context";
@@ -62,7 +62,7 @@ async function premiumAndOwnerIds(): Promise<number[]> {
 function alertDedupeKey(r: ConfluenceResult): string {
   const px = Math.round(r.price / 3) * 3;
   const entry = r.entryLow != null ? Math.round(r.entryLow) : 0;
-  return `${r.bias}:${r.score}:${px}:${entry}`;
+  return `${r.bias}:${r.grade}:${r.score}:${px}:${entry}`;
 }
 
 async function broadcast(bot: MyBot, text: string): Promise<void> {
@@ -77,20 +77,17 @@ async function broadcast(bot: MyBot, text: string): Promise<void> {
 async function runScheduledScan(bot: MyBot): Promise<void> {
   try {
     const r = await runXauConfluenceAnalysis();
-    // Only alert on executable scalp plans
-    const high =
-      r.planValid &&
-      r.score >= 3 &&
-      (r.bias === "BUY" || r.bias === "SELL") &&
-      r.layers.ltf &&
-      r.entryLow != null &&
-      r.stop != null &&
-      r.tp1 != null;
-
-    if (!high) {
+    // Auto-push only A-grade setups
+    if (r.grade !== "A") {
       logger.info(
-        { bias: r.bias, score: r.score, planValid: r.planValid },
-        "XAU bias scan — no alert",
+        {
+          bias: r.bias,
+          score: r.score,
+          planValid: r.planValid,
+          grade: r.grade,
+          gradeReasons: r.gradeReasons,
+        },
+        "XAU bias scan — no A-grade alert",
       );
       return;
     }
@@ -103,8 +100,8 @@ async function runScheduledScan(bot: MyBot): Promise<void> {
     }
     lastAlertKey = key;
     lastAlertAt = now;
-    await broadcast(bot, `🚨 *SCALP SETUP — ${r.bias}*\n\n` + formatConfluenceMessage(r));
-    logger.info({ key, score: r.score, bias: r.bias }, "XAU scalp alert sent");
+    await broadcast(bot, `🚨 *A-GRADE SCALP — ${r.bias}*\n\n` + formatConfluenceMessage(r));
+    logger.info({ key, score: r.score, bias: r.bias, grade: r.grade }, "XAU A-grade alert sent");
   } catch (err) {
     logger.error({ err }, "XAU bias scheduled scan failed");
   }
@@ -122,7 +119,7 @@ export function startXauBiasScheduler(bot: MyBot): void {
   );
   setTimeout(() => void runScheduledScan(bot), 90_000);
   scanTimer = setInterval(() => void runScheduledScan(bot), everyMs);
-  logger.info({ everyMs }, "XAU bias scheduler started");
+  logger.info({ everyMs }, "XAU bias scheduler started (A-grade only)");
 }
 
 export function registerXauBiasHandlers(bot: MyBot): void {
