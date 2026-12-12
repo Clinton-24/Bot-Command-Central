@@ -2,6 +2,7 @@
  * Forex News — calendar + 10-min pre-alerts.
  * Interactive tools (calendar / filters): Premium+ only.
  * Push news updates (10 min before): all approved users (Free/Premium/VIP).
+ * No notifications on weekends (Africa/Nairobi) — forex market closed.
  */
 import { InlineKeyboard } from "grammy";
 import { pool } from "@workspace/db";
@@ -29,6 +30,15 @@ const preAlertTimers = new Map<string, NodeJS.Timeout>();
 
 function nairobiNow(): Date {
   return new Date(new Date().toLocaleString("en-US", { timeZone: "Africa/Nairobi" }));
+}
+
+/** Forex market closed Sat/Sun (Africa/Nairobi). No forex notifications on weekends. */
+function isWeekendNairobi(date: Date = new Date()): boolean {
+  const wd = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Africa/Nairobi",
+    weekday: "short",
+  }).format(date);
+  return wd === "Sat" || wd === "Sun";
 }
 
 function mapImpact(raw?: string): Impact {
@@ -74,10 +84,6 @@ async function requirePremiumForex(ctx: BotContext): Promise<boolean> {
   return false;
 }
 
-/**
- * Explain how a release typically moves FX and why the impact level is high/medium.
- * Educational — not trading advice.
- */
 function explainMarketImpact(e: CalendarEvent): string {
   const title = (e.title || "").toLowerCase();
   const country = (e.country || "").toUpperCase();
@@ -414,12 +420,21 @@ function schedulePreAlertsForDay(bot: MyBot, events: CalendarEvent[]): void {
   const now = Date.now();
   for (const e of events) {
     if (e.impact !== "high" && e.impact !== "medium") continue;
+    // Skip events that release on the weekend (Nairobi)
+    if (isWeekendNairobi(e.date)) continue;
     const fireAt = e.date.getTime() - 10 * 60 * 1000;
+    // Also skip if the 10-min pre-alert itself would fire on weekend
+    if (isWeekendNairobi(new Date(fireAt))) continue;
     const delay = fireAt - now;
     if (delay < 5_000 || delay > 36 * 60 * 60 * 1000) continue;
     const key = `${e.date.toISOString()}:${e.title}`;
     const timer = setTimeout(async () => {
       preAlertTimers.delete(key);
+      // Safety: never send forex alerts on Sat/Sun even if timer was armed earlier
+      if (isWeekendNairobi()) {
+        logger.info({ title: e.title }, "forex pre-alert skipped — weekend");
+        return;
+      }
       const text = buildPreAlertMessage(e);
       const recipients = await listNewsUpdateRecipients();
       for (const userId of recipients) {
@@ -446,8 +461,12 @@ export function startForexNewsDailyScheduler(bot: MyBot): void {
     const delay = Math.max(5_000, next.getTime() - n.getTime());
     setTimeout(async () => {
       try {
-        const events = await loadEvents("week");
-        schedulePreAlertsForDay(bot, events);
+        if (isWeekendNairobi()) {
+          logger.info("forex daily arm skipped — weekend (no forex notifications)");
+        } else {
+          const events = await loadEvents("week");
+          schedulePreAlertsForDay(bot, events);
+        }
       } catch (err) {
         logger.error({ err }, "forex daily scheduler failed");
       }
@@ -457,7 +476,11 @@ export function startForexNewsDailyScheduler(bot: MyBot): void {
   };
   scheduleNext();
 
-  loadEvents("week")
-    .then((events) => schedulePreAlertsForDay(bot, events))
-    .catch((err) => logger.warn({ err }, "boot forex pre-alerts failed"));
+  if (isWeekendNairobi()) {
+    logger.info("boot forex pre-alerts skipped — weekend");
+  } else {
+    loadEvents("week")
+      .then((events) => schedulePreAlertsForDay(bot, events))
+      .catch((err) => logger.warn({ err }, "boot forex pre-alerts failed"));
+  }
 }
