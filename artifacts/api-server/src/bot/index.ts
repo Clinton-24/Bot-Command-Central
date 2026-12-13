@@ -29,6 +29,7 @@ import { startTradingAlertScheduler } from "./handlers/trading-sessions";
 import { registerForexNewsHandlers, startForexNewsDailyScheduler } from "./handlers/forex-news";
 import { registerVixMonitorHandlers, startVixFearGreedMonitor } from "./handlers/vix-monitor";
 import { registerXauBiasHandlers, startXauBiasScheduler } from "./handlers/xau-bias";
+import { registerOptionsVolHandlers } from "./handlers/options-vol";
 import {
   registerCustomerUpdateHandlers,
   scheduleCustomerUpdateBroadcast,
@@ -153,6 +154,7 @@ export function createBot(): MyBot {
   registerForexNewsHandlers(bot);
   registerVixMonitorHandlers(bot);
   registerXauBiasHandlers(bot);
+  registerOptionsVolHandlers(bot);
   registerCustomerUpdateHandlers(bot);
   registerSubscriptionHandlers(bot);
   startPaymentAutoConfirm(bot);
