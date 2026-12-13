@@ -101,7 +101,6 @@ export function registerWelcomeHandler(bot: MyBot): void {
       isNew = status === "created";
     }
 
-    // Welcome only — main menu is opened via button or /menu
     const name = displayName(from);
     await ctx.reply(growthWelcomeText(name, isNew, owner), {
       parse_mode: "Markdown",
@@ -109,9 +108,7 @@ export function registerWelcomeHandler(bot: MyBot): void {
     });
   };
 
-  // Primary welcome command
   bot.command("sharp", runWelcome);
-  // Keep /start for Telegram deep links (invite / referral payloads)
   bot.command("start", runWelcome);
 
   bot.command("invite", async (ctx) => {
@@ -176,20 +173,49 @@ export function registerWelcomeHandler(bot: MyBot): void {
   });
 
   bot.command("help", async (ctx) => {
-    await ctx.reply(
-      `📖 HELP\n━━━━━━━━━━━━━━━━━━\n\n` +
-        `🚀 /sharp — Welcome\n` +
-        `/menu — Main menu\n\n` +
-        `🤖 CRESCENT\n` +
-        `/crescent · /imagine · /briefing · /exit\n\n` +
-        `🛒 SHOP\n` +
-        `/orders · /myorders — Your orders\n\n` +
-        `⏰ REMINDERS\n` +
-        `/remind <time> <msg> · /reminders · /digest\n` +
-        `/connect_gmail · /inbox\n\n` +
-        `🩺 STATUS\n` +
-        `/health · /ping · /id · /menu\n` +
-        `/report <reason> — Report to admin\n`,
-    );
+    const uid = ctx.from?.id;
+    const owner = uid != null && isOwner(uid);
+
+    const userHelp =
+      `📖 *USER COMMANDS*\n━━━━━━━━━━━━━━━━━━\n\n` +
+      `*Start / menu*\n` +
+      `/start · /menu · /help\n\n` +
+      `*Crescent AI*\n` +
+      `/crescent — chat\n` +
+      `/imagine — images\n` +
+      `/briefing — summary\n` +
+      `/exit — leave AI mode\n\n` +
+      `*Shop & orders*\n` +
+      `/orders · /myorders\n\n` +
+      `*Reminders & mail*\n` +
+      `/remind <time> <msg>\n` +
+      `/reminders · /digest\n` +
+      `/connect_gmail · /inbox\n\n` +
+      `*Trading (Premium / VIP)*\n` +
+      `/trading — desk menu\n` +
+      `/bias — XAU scalp bias\n` +
+      `/vix — regime card (on demand)\n` +
+      `/vol · /spread · /greeks · /iv — options/vol desk\n` +
+      `/fxnews — calendar (Premium)\n` +
+      `/journal — log a trade\n\n` +
+      `*Status*\n` +
+      `/health · /ping · /id\n` +
+      `/report <reason> — contact admin\n\n` +
+      `_Push alerts only on major regime changes — not every market wiggle._`;
+
+    const adminHelp =
+      `\n\n🛠 *ADMIN / OWNER COMMANDS*\n━━━━━━━━━━━━━━━━━━\n\n` +
+      `/setgex — manual GEX levels\n` +
+      `/setiv — manual IV (atm/near/far)\n` +
+      `/kill · /unkill — emergency stop\n` +
+      `Owner panel: approve users, tiers, protocols, focus\n` +
+      `Trading desk: approve traders\n` +
+      `Payments: auto-confirm + plan auth\n\n` +
+      `_This admin block only appears for the owner._`;
+
+    const text = owner ? userHelp + adminHelp : userHelp;
+    await ctx.reply(text, { parse_mode: "Markdown" }).catch(async () => {
+      await ctx.reply(text.replace(/[*_`]/g, ""));
+    });
   });
 }
