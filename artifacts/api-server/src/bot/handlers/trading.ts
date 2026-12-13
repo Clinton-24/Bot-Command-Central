@@ -1,6 +1,6 @@
 /**
  * Trading section — journals + full FX/XAU toolkit (Premium / VIP / admin-approved)
- * Package: Strategy, Bias, VIX, Fear&Greed, High-impact news, journals, sessions
+ * Package: Strategy, Bias, VIX, F&G, Vol/Spreads, High-impact news, journals, sessions
  */
 import { InlineKeyboard } from "grammy";
 import { pool } from "@workspace/db";
@@ -90,6 +90,9 @@ function tradingKeyboard(opts: { owner?: boolean }): InlineKeyboard {
     .text("😱 F&G", "trading:fng")
     .text("⚡ High impact", "trading:highimpact")
     .row()
+    .text("📉 Vol desk", "vol:desk")
+    .text("📦 Spreads", "vol:spreads")
+    .row()
     .text("📘 Strategy", "trading:strategy")
     .text("⏰ My alerts", "trading:sessions")
     .row()
@@ -116,7 +119,7 @@ export async function openTradingPanel(ctx: BotContext): Promise<void> {
       : "Not opted in yet.";
     await ctx.reply(
       `📈 *TRADING DESK*\n━━━━━━━━━━━━━━━━━━\n\n` +
-        `Full package: *Bias · VIX · Fear&Greed · High-impact news · Journals*.\n\n` +
+        `Full package: *Bias · VIX · F&G · Vol/Spreads · High-impact news · Journals*.\n\n` +
         `🔒 Requires *Premium / VIP* or *admin approval*.\n` +
         `Your tier: ${TIER_EMOJI[gate.tier] ?? ""} ${TIER_LABEL[gate.tier] ?? gate.tier}\n` +
         `${status}`,
@@ -133,6 +136,7 @@ export async function openTradingPanel(ctx: BotContext): Promise<void> {
       `• 📊 VIX regime (/vix)\n` +
       `• 😱 Fear & Greed\n` +
       `• ⚡ High-impact news\n` +
+      `• 📉 Options/Vol desk (/vol /spread /greeks)\n` +
       `• Journals + session alerts\n\n` +
       `Pair focus: XAUUSD · Session open ~*01:00 Nairobi*`,
     {
@@ -377,9 +381,7 @@ export function registerTradingHandlers(bot: MyBot): void {
       return;
     }
     await ctx.reply("Use /vix for the full regime card (same data as the monitor).");
-    // Trigger same path as command by soft-prompt — user can tap again after
     try {
-      // Reuse command logic: ask monitor via dynamic import of build is heavy; prompt is fine
       await ctx.reply("Or send: `/vix`", { parse_mode: "Markdown" });
     } catch {
       /* ignore */
@@ -400,7 +402,15 @@ export function registerTradingHandlers(bot: MyBot): void {
       return;
     }
     const tone =
-      fg.value < 25 ? "Extreme Fear" : fg.value < 45 ? "Fear" : fg.value < 55 ? "Neutral" : fg.value < 75 ? "Greed" : "Extreme Greed";
+      fg.value < 25
+        ? "Extreme Fear"
+        : fg.value < 45
+          ? "Fear"
+          : fg.value < 55
+            ? "Neutral"
+            : fg.value < 75
+              ? "Greed"
+              : "Extreme Greed";
     await ctx.reply(
       `😱 *Fear & Greed*\n━━━━━━━━━━━━━━━━━━\n\n` +
         `*Score:* ${fg.value} — ${fg.label || tone}\n` +
@@ -480,6 +490,7 @@ export function registerTradingHandlers(bot: MyBot): void {
         `• *Bias* — confluence entry plan\n` +
         `• *VIX* — risk regime\n` +
         `• *F&G* — sentiment\n` +
+        `• *Vol desk* — IV + spreads (/vol)\n` +
         `• *High impact* — news risk\n\n` +
         `Session open: *~01:00 Nairobi*\n` +
         `FRVP playbook: POC bounce · VA reversal · Breakout only.`,
