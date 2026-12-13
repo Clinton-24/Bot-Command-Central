@@ -43,16 +43,19 @@ let finnhubReconnect: NodeJS.Timeout | null = null;
 let started = false;
 let impulseHandler: ImpulseHandler | null = null;
 
-const IMPULSE_COOLDOWN_MS = 3 * 60_000;
-const WINDOW_MS = 5 * 60_000;
+// Was 3 min cooldown / 5 min window with low thresholds — fired constantly
+// during ordinary volatility. Widened window, raised thresholds, much longer
+// cooldown so only genuinely sharp, rare moves reach users.
+const IMPULSE_COOLDOWN_MS = 2 * 3600_000; // 2 hours per symbol
+const WINDOW_MS = 15 * 60_000; // 15-minute window instead of 5
 
 const THRESHOLDS: Record<string, number> = {
-  BTC: 1.2, // % in 5 min
-  GOLD: 0.35,
-  SPX: 0.4,
-  VIX: 3.0, // treat as % of level roughly
-  USDJPY: 0.25,
-  DXY: 0.2,
+  BTC: 3.5,    // % in 15 min — was 1.2% in 5 min (way too sensitive)
+  GOLD: 0.9,
+  SPX: 1.0,
+  VIX: 8.0,
+  USDJPY: 0.6,
+  DXY: 0.5,
 };
 
 function scheduleReconnect(kind: "binance" | "finnhub", connect: () => void): void {

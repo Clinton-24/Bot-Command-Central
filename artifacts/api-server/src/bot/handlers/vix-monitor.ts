@@ -58,6 +58,15 @@ let lastVixBucket: "lt15" | "15_20" | "20_25" | "gt25" | null = null;
 let lastVixPrice: number | null = null;
 let lastQuotes: Record<string, Quote> = {};
 let lastDailySummaryKey = "";
+
+// Per-symbol impulse cooldown: once a symbol fires, it can't fire again for
+// COOLDOWN_MS even if the threshold is still crossed on later polls — this is
+// what was causing the spam (every 15-min poll re-triggered the same move).
+const IMPULSE_COOLDOWN_MS = 4 * 3600_000; // 4 hours per symbol
+const lastImpulseFiredAt: Record<string, number> = {};
+// Require move to meaningfully worsen (not just stay above threshold) to refire within cooldown
+const lastImpulseMoveAbs: Record<string, number> = {};
+const REFIRE_ESCALATION = 1.5; // must be 50% bigger than last fired move to refire early
 let lastFearGreed: { value: number | null; source: string; label: string } = {
   value: null,
   source: "none",
@@ -498,30 +507,65 @@ function snapshotFromLive(impulse: ImpulseEvent): Snapshot | null {
   };
 }
 
+function impulseGate(key: string, moveAbs: number, now: number): boolean {
+  const lastAt = lastImpulseFiredAt[key];
+  if (lastAt == null) return true; // never fired — allow
+  const sinceLast = now - lastAt;
+  if (sinceLast >= IMPULSE_COOLDOWN_MS) return true; // cooldown expired — allow
+  // Still in cooldown: only allow if the move escalated significantly further
+  const prevMove = lastImpulseMoveAbs[key] ?? 0;
+  return moveAbs >= prevMove * REFIRE_ESCALATION;
+}
+
+function markImpulseFired(key: string, moveAbs: number, now: number): void {
+  lastImpulseFiredAt[key] = now;
+  lastImpulseMoveAbs[key] = moveAbs;
+}
+
 function detectImpulse(snap: Snapshot): string | null {
+  const now = Date.now();
   const reasons: string[] = [];
+
   if (snap.vix != null && lastVixPrice != null) {
     const d = snap.vix - lastVixPrice;
     const abs = Math.abs(d);
-    if (abs >= 2.0 || (lastVixPrice > 0 && abs / lastVixPrice >= 0.12)) {
+    const isBigMove = abs >= 2.0 || (lastVixPrice > 0 && abs / lastVixPrice >= 0.12);
+    if (isBigMove && impulseGate("VIX", abs, now)) {
       reasons.push(`VIX ${d > 0 ? "+" : ""}${d.toFixed(2)} pts (${lastVixPrice.toFixed(2)} → ${snap.vix.toFixed(2)})`);
+      markImpulseFired("VIX", abs, now);
     }
   }
+
   for (const key of ["SPX", "GOLD", "BTC"] as const) {
-    const now = snap.quotes[key]?.changePct24h;
+    const dayPct = snap.quotes[key]?.changePct24h;
     const priceNow = snap.quotes[key]?.price;
     const pricePrev = lastQuotes[key]?.price;
+
+    // Poll-to-poll move (short-term jolt)
     if (priceNow != null && pricePrev != null && pricePrev > 0) {
       const move = ((priceNow - pricePrev) / pricePrev) * 100;
       const thr = key === "BTC" ? 2.5 : key === "GOLD" ? 0.8 : 0.7;
-      if (Math.abs(move) >= thr) {
+      const moveAbs = Math.abs(move);
+      if (moveAbs >= thr && impulseGate(`${key}_poll`, moveAbs, now)) {
         reasons.push(`${key} ${move > 0 ? "+" : ""}${move.toFixed(2)}% vs last poll`);
+        markImpulseFired(`${key}_poll`, moveAbs, now);
       }
     }
-    if (now != null && Math.abs(now) >= (key === "BTC" ? 4 : 1.5)) {
-      if (!reasons.some((r) => r.startsWith(key))) reasons.push(`${key} day ${pct(now)}`);
+
+    // Day-level move (sustained trend) — separate cooldown key so it doesn't
+    // refire every single poll while the day stays red/green past threshold
+    if (dayPct != null) {
+      const dayThr = key === "BTC" ? 4 : 1.5;
+      const dayAbs = Math.abs(dayPct);
+      if (dayAbs >= dayThr && impulseGate(`${key}_day`, dayAbs, now)) {
+        if (!reasons.some((r) => r.startsWith(key))) {
+          reasons.push(`${key} day ${pct(dayPct)}`);
+          markImpulseFired(`${key}_day`, dayAbs, now);
+        }
+      }
     }
   }
+
   return reasons.length ? reasons.join("; ") : null;
 }
 
@@ -567,7 +611,7 @@ async function onWsImpulse(ev: ImpulseEvent): Promise<void> {
   const bot = botRef;
   if (!bot) return;
   const now = Date.now();
-  if (now - lastWsImpulseAlertAt < 90_000) return;
+  if (now - lastWsImpulseAlertAt < 30 * 60_000) return; // global 30-min gap between any live impulse alerts
   lastWsImpulseAlertAt = now;
 
   const snap = snapshotFromLive(ev);
