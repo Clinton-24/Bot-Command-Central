@@ -149,24 +149,26 @@ function buildOpenAiMessages(messages: ChatMessage[]): Array<{ role: string; con
 }
 
 function googleModelId(model: string): string {
-  // Keep real Gemini IDs — collapsing 2.0/2.5 → 3.8 broke vision fallbacks
+  // Google retired 1.5 / 2.0 flash IDs (Dec 2026). Map to current Gemini 3.5 / 2.5 names.
   let id = nativeModelId(model).replace(/:free$/i, "").trim();
-  if (!id) return "gemini-2.0-flash";
+  if (!id) return "gemini-3.5-flash";
   id = id.replace(/^models\//, "");
-  if (id === "gemini-flash-latest") return "gemini-2.0-flash";
-  if (id.includes("gemini-2.5-flash-lite")) return "gemini-2.5-flash-lite";
+  if (id === "gemini-flash-latest") return "gemini-3.5-flash";
+  // Current lineup
+  if (id.includes("gemini-3.5-flash-lite")) return "gemini-3.5-flash-lite";
+  if (id.includes("gemini-3.5-flash")) return "gemini-3.5-flash";
+  if (id.includes("gemini-3.8-flash")) return "gemini-3.5-flash";
+  if (id.includes("gemini-3.6-flash")) return "gemini-3.5-flash";
+  if (id.includes("gemini-2.5-flash-lite")) return "gemini-3.5-flash-lite";
   if (id.includes("gemini-2.5-flash")) return "gemini-2.5-flash";
   if (id.includes("gemini-2.5-pro")) return "gemini-2.5-pro";
-  if (id.includes("gemini-2.0-flash-lite")) return "gemini-2.0-flash-lite";
-  if (id.includes("gemini-2.0-flash")) return "gemini-2.0-flash";
-  if (id.includes("gemini-1.5-pro")) return "gemini-1.5-pro";
-  if (id.includes("gemini-1.5-flash")) return "gemini-1.5-flash";
-  if (id.includes("gemini-3.8-flash")) return "gemini-2.0-flash";
-  if (id.includes("gemini-3.6-flash")) return "gemini-2.0-flash";
-  if (id.includes("gemini-3.5-flash-lite")) return "gemini-2.0-flash-lite";
-  if (id.includes("gemini-3.5-flash")) return "gemini-2.5-flash";
+  // Retired → replacements recommended by Google API
+  if (id.includes("gemini-3.5-flash-lite")) return "gemini-3.5-flash-lite";
+  if (id.includes("gemini-3.5-flash")) return "gemini-3.5-flash";
+  if (id.includes("gemini-3.5-flash")) return "gemini-3.5-flash-lite";
+  if (id.includes("gemini-2.5-pro")) return "gemini-2.5-pro";
   if (id.startsWith("gemini-")) return id;
-  return "gemini-2.0-flash";
+  return "gemini-3.5-flash";
 }
 
 async function callGoogle(
@@ -376,7 +378,7 @@ const OPENROUTER_FREE_CHAT = [
   "nvidia/nemotron-nano-9b-v2:free",
 ];
 
-const GOOGLE_CHAT = [process.env.CRESCENT_CHAT_MODEL?.trim() || "gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.0-flash-lite"].filter((m, i, a) => m && a.indexOf(m) === i);
+const GOOGLE_CHAT = [process.env.CRESCENT_CHAT_MODEL?.trim() || "gemini-3.5-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"].filter((m, i, a) => m && a.indexOf(m) === i);
 
 function messagesHaveImage(messages: ChatMessage[]): boolean {
   for (const message of messages) {
@@ -421,9 +423,9 @@ export async function routeChat(task: TaskType, messages: ChatMessage[]): Promis
     const visionPrimary =
       process.env.CRESCENT_VISION_MODEL?.trim() ||
       process.env.CRESCENT_CHAT_MODEL?.trim() ||
-      "gemini-2.0-flash";
+      "gemini-3.5-flash";
     if (hasGoogle) {
-      candidates = [visionPrimary, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"];
+      candidates = [visionPrimary, "gemini-2.5-flash", "gemini-3.5-flash", "gemini-3.5-flash"];
     } else if (hasOR) {
       candidates = [
         "google/gemini-2.0-flash-exp:free",
@@ -433,7 +435,7 @@ export async function routeChat(task: TaskType, messages: ChatMessage[]): Promis
     } else if (hasOpenAI) {
       candidates = ["gpt-4o-mini", "gpt-4o"];
     } else {
-      candidates = [visionPrimary, "gemini-2.0-flash", "gemini-1.5-flash"];
+      candidates = [visionPrimary, "gemini-3.5-flash", "gemini-3.5-flash"];
     }
   } else if (hasGoogle) {
     candidates = GOOGLE_CHAT.slice(0, 3);
