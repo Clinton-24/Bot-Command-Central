@@ -204,9 +204,12 @@ async function telegramPhotoDataUrl(bot: MyBot, fileId: string): Promise<string>
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) throw new Error("TELEGRAM_BOT_TOKEN not set");
   const url = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
   if (!res.ok) throw new Error(`Failed to download Telegram photo (${res.status})`);
   const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 64) {
+    throw new Error("Downloaded photo was empty — try sending it again.");
+  }
   if (buf.length > 4 * 1024 * 1024) {
     throw new Error("Photo is too large to analyse (max ~4MB). Send a smaller image.");
   }
@@ -216,6 +219,7 @@ async function telegramPhotoDataUrl(bot: MyBot, fileId: string): Promise<string>
     lower.endsWith(".webp") ? "image/webp" :
     lower.endsWith(".gif") ? "image/gif" :
     "image/jpeg";
+  logger.info({ bytes: buf.length, mime, path: file.file_path }, "Crescent vision photo downloaded");
   return `data:${mime};base64,${buf.toString("base64")}`;
 }
 
@@ -260,24 +264,27 @@ async function askHexagon(
   const system = imageUrl
     ? (
       baseSystem +
-      "\n\nVISION MODE (ACTIVE): An image is attached as multimodal content. " +
-      "You CAN and MUST see it. " +
+      "\n\nVISION MODE (ACTIVE — IMAGE IS ATTACHED AS MULTIMODAL INPUT): " +
+      "An image is present in this request. You CAN see it. " +
+      "Do NOT say 'no image was attached', 'I cannot see images', or ask the user to resend unless the pixels are blank. " +
+      "Ignore any earlier rule about not claiming an image — for this turn an image IS attached. " +
       "Read the image ONCE. Extract all visible text in a single clean transcription. " +
       "Do NOT repeat the same paragraph, list, or block of text. " +
       "If the user asked to capture/write the text, output only the transcribed text (once). " +
-      "Otherwise: short description + one OCR block. Never say you cannot see images."
+      "Otherwise: short description + one OCR block of the visible text/levels."
     )
     : baseSystem;
   let userContent: string | ContentPart[] = userMessage;
   if (imageUrl) {
+    if (!imageUrl.startsWith("data:image/")) {
+      throw new Error("Internal vision error: image payload is not a data URL");
+    }
+    const promptText =
+      userMessage ||
+      "Extract all readable text from this image exactly once. Do not repeat any line. If there is little text, briefly describe the image.";
     userContent = [
-      {
-        type: "text",
-        text:
-          userMessage ||
-          "Extract all readable text from this image exactly once. Do not repeat any line. If there is little text, briefly describe the image.",
-      },
       { type: "image_url", image_url: { url: imageUrl } },
+      { type: "text", text: promptText },
     ];
   }
   const messages: ChatMessage[] = [
@@ -533,12 +540,7 @@ export function registerHexagonHandlers(bot: MyBot): void {
     if (!ctx.from) return next();
 
     const pending = ctx.session.pendingAction ?? "";
-    const inCrescent =
-      !!ctx.session.crescentMode ||
-      pending === "hexagon:input" ||
-      pending === "hexagon:imagine" ||
-      pending.startsWith("hexagon:");
-    if (!inCrescent) return next();
+    // Do not steal photos meant for other flows (cards, access, etc.)
     if (
       pending &&
       pending !== "hexagon:input" &&
@@ -550,14 +552,13 @@ export function registerHexagonHandlers(bot: MyBot): void {
 
     const photos = ctx.message.photo;
     if (!photos?.length) return next();
+
+    // Prefer largest Telegram size under ~4MB
     let best = photos[photos.length - 1]!;
     for (let i = photos.length - 1; i >= 0; i--) {
       const p = photos[i]!;
-      if ((p.file_size ?? 0) > 0 && (p.file_size ?? 0) <= 1_500_000) {
-        best = p;
-        break;
-      }
-      if ((p.width ?? 0) > 0 && (p.width ?? 0) <= 1280) {
+      const size = p.file_size ?? 0;
+      if (size > 0 && size <= 3_800_000) {
         best = p;
         break;
       }
@@ -566,15 +567,55 @@ export function registerHexagonHandlers(bot: MyBot): void {
     enableCrescentChat(ctx);
 
     try {
-      await ctx.replyWithChatAction("upload_photo").catch(() => {});
+      await ctx.replyWithChatAction("typing").catch(() => {});
+      logger.info(
+        { userId: ctx.from.id, fileId: best.file_id, w: best.width, h: best.height, size: best.file_size },
+        "Crescent photo vision start",
+      );
       const dataUrl = await telegramPhotoDataUrl(bot, best.file_id);
       const caption =
         ctx.message.caption?.trim() ||
-        "You can see this image. Describe it briefly and extract all visible text exactly once. Never say you cannot see images.";
+        "Read this image. Extract all visible text, prices, and chart levels. An image IS attached.";
       await handleHexagonMessage(ctx, caption, dataUrl);
     } catch (err) {
       logger.error({ err }, "photo vision failed");
       await ctx.reply(`❌ Could not read that photo: ${err instanceof Error ? err.message : "Unknown"}`);
+    }
+  });
+
+  bot.on("message:document", async (ctx, next) => {
+    if (ctx.chat?.type !== "private") return next();
+    if (!ctx.from) return next();
+    const pending = ctx.session.pendingAction ?? "";
+    if (
+      pending &&
+      pending !== "hexagon:input" &&
+      pending !== "hexagon:imagine" &&
+      !pending.startsWith("hexagon:")
+    ) {
+      return next();
+    }
+    const doc = ctx.message.document;
+    if (!doc?.file_id) return next();
+    const mime = (doc.mime_type ?? "").toLowerCase();
+    const name = (doc.file_name ?? "").toLowerCase();
+    const isImage = mime.startsWith("image/") || /\.(jpe?g|png|webp|gif|bmp)$/i.test(name);
+    if (!isImage) return next();
+    if ((doc.file_size ?? 0) > 4 * 1024 * 1024) {
+      await ctx.reply("That image file is too large to analyse (max ~4MB).");
+      return;
+    }
+    enableCrescentChat(ctx);
+    try {
+      await ctx.replyWithChatAction("typing").catch(() => {});
+      const dataUrl = await telegramPhotoDataUrl(bot, doc.file_id);
+      const caption =
+        ctx.message.caption?.trim() ||
+        "Read this image. Extract all visible text, prices, and chart levels. An image IS attached.";
+      await handleHexagonMessage(ctx, caption, dataUrl);
+    } catch (err) {
+      logger.error({ err }, "document vision failed");
+      await ctx.reply(`❌ Could not read that image: ${err instanceof Error ? err.message : "Unknown"}`);
     }
   });
 }

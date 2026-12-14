@@ -112,8 +112,10 @@ function backoffMs(attempt: number): number {
 async function requestJson(
   url: string,
   init: RequestInit,
+  opts?: { timeoutMs?: number },
 ): Promise<Record<string, unknown>> {
-  const timeoutMs = Math.min(getModelConfig().defaults.timeoutSeconds * 1000, 12_000);
+  const base = getModelConfig().defaults.timeoutSeconds * 1000;
+  const timeoutMs = opts?.timeoutMs ?? Math.min(Math.max(base, 15_000), 60_000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -147,19 +149,24 @@ function buildOpenAiMessages(messages: ChatMessage[]): Array<{ role: string; con
 }
 
 function googleModelId(model: string): string {
-  let id = nativeModelId(model).replace(/:free$/i, "");
-  if (id.includes("gemini-3.8-flash")) return "gemini-3.8-flash";
-  if (id.includes("gemini-3.6-flash")) return "gemini-3.6-flash";
-  if (id.includes("gemini-3.5-flash-lite")) return "gemini-3.5-flash-lite";
-  if (id.includes("gemini-3.1-flash-lite")) return "gemini-3.1-flash-lite";
-  if (id.includes("gemini-2.5-pro")) return "gemini-3.8-flash";
-  if (id.includes("gemini-2.5-flash")) return "gemini-3.8-flash";
-  if (id.includes("gemini-2.0-flash-lite")) return "gemini-3.5-flash-lite";
-  if (id.includes("gemini-2.0-flash")) return "gemini-3.8-flash";
-  if (id.includes("gemini-1.5-flash")) return "gemini-3.5-flash-lite";
-  if (id.includes("gemini-1.5-pro")) return "gemini-3.8-flash";
+  // Keep real Gemini IDs — collapsing 2.0/2.5 → 3.8 broke vision fallbacks
+  let id = nativeModelId(model).replace(/:free$/i, "").trim();
+  if (!id) return "gemini-2.0-flash";
+  id = id.replace(/^models\//, "");
+  if (id === "gemini-flash-latest") return "gemini-2.0-flash";
+  if (id.includes("gemini-2.5-flash-lite")) return "gemini-2.5-flash-lite";
+  if (id.includes("gemini-2.5-flash")) return "gemini-2.5-flash";
+  if (id.includes("gemini-2.5-pro")) return "gemini-2.5-pro";
+  if (id.includes("gemini-2.0-flash-lite")) return "gemini-2.0-flash-lite";
+  if (id.includes("gemini-2.0-flash")) return "gemini-2.0-flash";
+  if (id.includes("gemini-1.5-pro")) return "gemini-1.5-pro";
+  if (id.includes("gemini-1.5-flash")) return "gemini-1.5-flash";
+  if (id.includes("gemini-3.8-flash")) return "gemini-2.0-flash";
+  if (id.includes("gemini-3.6-flash")) return "gemini-2.0-flash";
+  if (id.includes("gemini-3.5-flash-lite")) return "gemini-2.0-flash-lite";
+  if (id.includes("gemini-3.5-flash")) return "gemini-2.5-flash";
   if (id.startsWith("gemini-")) return id;
-  return "gemini-3.8-flash";
+  return "gemini-2.0-flash";
 }
 
 async function callGoogle(
@@ -186,26 +193,48 @@ async function callGoogle(
     if (typeof message.content === "string") {
       parts.push({ text: message.content });
     } else {
+      const textParts: Array<Record<string, unknown>> = [];
+      const imageParts: Array<Record<string, unknown>> = [];
       for (const part of message.content) {
         if (part.type === "text") {
-          parts.push({ text: part.text });
+          textParts.push({ text: part.text });
+          continue;
+        }
+        const url = (part.image_url?.url ?? "").trim();
+        const match = url.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/i);
+        if (match) {
+          const mime = match[1]!.toLowerCase();
+          const data = match[2]!.replace(/\s+/g, "");
+          if (data.length < 32) throw new Error("Image payload was empty after decode");
+          imageParts.push({
+            inlineData: {
+              mimeType: mime,
+              data,
+            },
+          });
+        } else if (url.startsWith("http://") || url.startsWith("https://")) {
+          imageParts.push({
+            fileData: {
+              mimeType: "image/jpeg",
+              fileUri: url,
+            },
+          });
         } else {
-          const url = part.image_url.url;
-          const match = url.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/);
-          if (match) {
-            parts.push({
-              inline_data: {
-                mime_type: match[1],
-                data: match[2],
-              },
-            });
-          } else {
-            parts.push({ text: `[Image URL: ${url}]` });
-          }
+          textParts.push({ text: "[Image could not be attached — invalid data URL]" });
         }
       }
+      parts.push(...imageParts, ...textParts);
     }
     if (parts.length) contents.push({ role, parts });
+  }
+
+  if (messagesHaveImage(messages)) {
+    const hasInline = contents.some((c) =>
+      c.parts.some((p) => "inlineData" in p || "inline_data" in p || "fileData" in p),
+    );
+    if (!hasInline) {
+      throw new Error("Vision request built without an image part for Google Gemini");
+    }
   }
 
   if (contents.length === 0) {
@@ -224,14 +253,18 @@ async function callGoogle(
   }
 
   const url = `${providerConfig.baseUrl}/models/${resolvedModel}:generateContent`;
-  const result = await requestJson(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": apiKey,
+  const result = await requestJson(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  });
+    { timeoutMs: messagesHaveImage(messages) ? 55_000 : undefined },
+  );
 
   const candidates = Array.isArray(result.candidates) ? result.candidates : [];
   const first = candidates[0] as { content?: { parts?: Array<{ text?: string }> } } | undefined;
@@ -343,7 +376,7 @@ const OPENROUTER_FREE_CHAT = [
   "nvidia/nemotron-nano-9b-v2:free",
 ];
 
-const GOOGLE_CHAT = [process.env.CRESCENT_CHAT_MODEL?.trim() || "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"].filter((m, i, a) => m && a.indexOf(m) === i);
+const GOOGLE_CHAT = [process.env.CRESCENT_CHAT_MODEL?.trim() || "gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.0-flash-lite"].filter((m, i, a) => m && a.indexOf(m) === i);
 
 function messagesHaveImage(messages: ChatMessage[]): boolean {
   for (const message of messages) {
@@ -385,11 +418,23 @@ export async function routeChat(task: TaskType, messages: ChatMessage[]): Promis
   let candidates = getTaskModels(task);
 
   if (hasImage) {
-    candidates = hasGoogle
-      ? [process.env.CRESCENT_CHAT_MODEL?.trim() || "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"]
-      : hasOR
-        ? ["google/gemini-2.0-flash-exp:free"]
-        : ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
+    const visionPrimary =
+      process.env.CRESCENT_VISION_MODEL?.trim() ||
+      process.env.CRESCENT_CHAT_MODEL?.trim() ||
+      "gemini-2.0-flash";
+    if (hasGoogle) {
+      candidates = [visionPrimary, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"];
+    } else if (hasOR) {
+      candidates = [
+        "google/gemini-2.0-flash-exp:free",
+        "google/gemini-2.5-flash-preview-05-20",
+        "openai/gpt-4o-mini",
+      ];
+    } else if (hasOpenAI) {
+      candidates = ["gpt-4o-mini", "gpt-4o"];
+    } else {
+      candidates = [visionPrimary, "gemini-2.0-flash", "gemini-1.5-flash"];
+    }
   } else if (hasGoogle) {
     candidates = GOOGLE_CHAT.slice(0, 3);
   } else if (hasOR && !hasOpenAI && !hasAnthropic) {
@@ -418,14 +463,25 @@ export async function routeChat(task: TaskType, messages: ChatMessage[]): Promis
       const maxAttempts = 0;
       for (let attempt = 0; attempt <= maxAttempts; attempt++) {
         try {
+          const tokenCap = hasImage
+            ? Math.min(route.params.maxTokens, 2000)
+            : Math.min(route.params.maxTokens, 800);
           const reply = await callProvider(
             provider,
             model,
             messages,
-            Math.min(route.params.maxTokens, 800),
+            tokenCap,
             route.params.temperature,
           );
-          logger.info({ task, model, provider }, "AI model responded");
+          if (
+            hasImage &&
+            /no image.{0,40}attached|not (been )?attached|cannot see (the )?(image|photo|picture)|can'?t see (the )?(image|photo)|didn'?t receive (an )?(image|photo)|no (photo|picture|image).{0,20}(attached|provided|included)|send (the )?(chart|screenshot|image|photo)/i.test(
+              reply,
+            )
+          ) {
+            throw new Error("Vision model ignored the attached image");
+          }
+          logger.info({ task, model, provider, hasImage }, "AI model responded");
           return { reply, model, provider, task };
         } catch (err) {
           lastError = err instanceof Error ? err.message : "provider request failed";
