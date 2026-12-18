@@ -124,6 +124,17 @@ export function registerMenuHandlers(bot: MyBot): void {
       }
 
       const action = ctx.session.pendingAction;
+      // Photos / image files must reach hexagon vision handlers — do NOT strip to caption-only text
+      const hasPhoto = Array.isArray(ctx.message?.photo) && ctx.message.photo.length > 0;
+      const doc = ctx.message?.document;
+      const docMime = (doc?.mime_type ?? "").toLowerCase();
+      const docName = (doc?.file_name ?? "").toLowerCase();
+      const hasImageDoc =
+        !!doc &&
+        (docMime.startsWith("image/") || /\.(jpe?g|png|webp|gif|bmp)$/i.test(docName));
+      if (hasPhoto || hasImageDoc) {
+        return next();
+      }
       if (ctx.session.crescentMode || action === "hexagon:input" || action === "hexagon:imagine") {
         await handleHexagonMessage(ctx, text);
         return;
