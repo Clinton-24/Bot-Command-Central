@@ -8,8 +8,11 @@ import { runAutoUpdateAnnounce } from "./lib/auto-updates";
 import { createCryptoBotRouter } from "./bot/handlers/cryptobot";
 import { getKillStatus } from "./bot/handlers/kill";
 import { isGmailOAuthAppConfigured, exchangeCodeAndSave, verifyOAuthState } from "./lib/gmail";
+import { getBackupToken, resolveBackupFile } from "./lib/db-backup";
 import { pool } from "@workspace/db";
 import type { Request, Response, NextFunction } from "express";
+import fs from "node:fs";
+import path from "node:path";
 
 const rawPort = process.env["PORT"];
 if (!rawPort) throw new Error("PORT environment variable is required");
@@ -69,6 +72,27 @@ app.get("/health", async (_req, res) => {
 });
 app.get("/healthz", (_req, res) => {
   res.status(200).send("ok");
+});
+
+/**
+ * Tokenized backup download — for pulling SQL dumps to your local computer.
+ * GET /backups/download?token=...&file=crescent-....sql
+ */
+app.get("/backups/download", (req: Request, res: Response) => {
+  const token = typeof req.query.token === "string" ? req.query.token : "";
+  const file = typeof req.query.file === "string" ? req.query.file : "";
+  if (!token || token !== getBackupToken()) {
+    res.status(401).send("Unauthorized");
+    return;
+  }
+  const full = resolveBackupFile(file);
+  if (!full || !fs.existsSync(full)) {
+    res.status(404).send("Backup not found");
+    return;
+  }
+  res.setHeader("Content-Type", "application/sql; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="${path.basename(full)}"`);
+  fs.createReadStream(full).pipe(res);
 });
 
 app.get("/test-ai", async (_req, res) => {

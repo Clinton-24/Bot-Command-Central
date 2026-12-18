@@ -36,6 +36,7 @@ import {
 } from "./handlers/customer-updates";
 import { killSwitchMiddleware, registerKillHandlers, getKillStatus } from "./handlers/kill";
 import { activityAlertMiddleware, registerActivityCommands } from "./handlers/activity";
+import { registerBackupHandlers, startBackupJobs } from "./handlers/backup";
 import { createPgSessionStorage } from "../lib/session-store";
 import { isGmailOAuthAppConfigured } from "../lib/gmail";
 import { pool } from "@workspace/db";
@@ -160,6 +161,7 @@ export function createBot(): MyBot {
   startPaymentAutoConfirm(bot);
   registerAIAgentHandlers(bot);
   registerOwnerHandlers(bot);
+  registerBackupHandlers(bot);
   registerDbLogsHandlers(bot);
   registerDbLogsCallbacks(bot);
 
@@ -169,6 +171,7 @@ export function createBot(): MyBot {
   startVixFearGreedMonitor(bot);
   startXauBiasScheduler(bot);
   scheduleCustomerUpdateBroadcast(bot);
+  startBackupJobs(bot);
 
   bot.catch((err) => {
     const e = err.error as { error_code?: number; description?: string } | Error;
