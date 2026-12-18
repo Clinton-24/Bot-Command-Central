@@ -1,10 +1,9 @@
 /**
- * Periodic / on-demand PostgreSQL logical backups.
- * Writes .sql dumps to BACKUP_DIR (default: ./backups) so the owner can
- * download them to a local drive via Telegram or a tokenized HTTP link.
+ * PostgreSQL logical backups (full + incremental).
  *
- * Does not require the pg_dump binary — dumps via SQL queries for portability
- * on Render / Replit / any Node host.
+ * Storage: BACKUP_DIR (default ./backups) — set this to the folder you want.
+ * Incremental: only rows newer than the last backup watermark are written.
+ * State file: <BACKUP_DIR>/backup-state.json tracks per-table cursors.
  */
 
 import fs from "node:fs/promises";
@@ -14,25 +13,61 @@ import { pool } from "@workspace/db";
 import { logger } from "./logger";
 
 const DEFAULT_DIR = path.resolve(process.cwd(), "backups");
-const MAX_KEEP = Math.max(1, parseInt(process.env.BACKUP_KEEP_COUNT ?? "14", 10) || 14);
+const MAX_KEEP = Math.max(1, parseInt(process.env.BACKUP_KEEP_COUNT ?? "30", 10) || 30);
+const STATE_FILE = "backup-state.json";
 
-export function getBackupDir(): string {
-  return process.env.BACKUP_DIR?.trim() || DEFAULT_DIR;
-}
+/** Timestamp-like columns we use for incremental filtering (first match wins). */
+const TIME_COLUMNS = [
+  "updated_at",
+  "created_at",
+  "last_seen_at",
+  "approved_at",
+  "blocked_at",
+  "sent_at",
+  "fire_at",
+  "expires_at",
+];
 
-/** Shared secret for download URLs. Falls back to a hash of DATABASE_URL. */
-export function getBackupToken(): string {
-  const explicit = process.env.BACKUP_DOWNLOAD_TOKEN?.trim();
-  if (explicit) return explicit;
-  const seed = process.env.DATABASE_URL || process.env.TELEGRAM_BOT_TOKEN || "crescent-backup";
-  return crypto.createHash("sha256").update(`backup:${seed}`).digest("hex").slice(0, 32);
-}
+export type BackupMode = "incremental" | "full";
 
 export interface BackupInfo {
   filename: string;
   path: string;
   sizeBytes: number;
   createdAt: Date;
+  mode: BackupMode;
+  tablesDumped: number;
+  rowsDumped: number;
+  tablesSkipped: number;
+  /** True when incremental found nothing new */
+  empty: boolean;
+}
+
+interface TableState {
+  /** ISO timestamp of last backed-up max(time column) */
+  since?: string;
+  /** Max numeric primary key seen (fallback when no time column) */
+  maxId?: number;
+  timeColumn?: string;
+  idColumn?: string;
+}
+
+interface BackupState {
+  version: 1;
+  lastFullAt?: string;
+  lastIncrementalAt?: string;
+  tables: Record<string, TableState>;
+}
+
+export function getBackupDir(): string {
+  return process.env.BACKUP_DIR?.trim() || DEFAULT_DIR;
+}
+
+export function getBackupToken(): string {
+  const explicit = process.env.BACKUP_DOWNLOAD_TOKEN?.trim();
+  if (explicit) return explicit;
+  const seed = process.env.DATABASE_URL || process.env.TELEGRAM_BOT_TOKEN || "crescent-backup";
+  return crypto.createHash("sha256").update(`backup:${seed}`).digest("hex").slice(0, 32);
 }
 
 function sqlLiteral(value: unknown): string {
@@ -43,11 +78,35 @@ function sqlLiteral(value: unknown): string {
   }
   if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
   if (value instanceof Date) return `'${value.toISOString().replace(/'/g, "''")}'`;
+  if (Buffer.isBuffer(value)) return `'\\x${value.toString("hex")}'`;
   if (typeof value === "object") {
     return `'${JSON.stringify(value).replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
   }
   const s = String(value);
   return `'${s.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
+}
+
+function qIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+async function ensureDir(dir: string): Promise<void> {
+  await fs.mkdir(dir, { recursive: true });
+}
+
+async function loadState(dir: string): Promise<BackupState> {
+  try {
+    const raw = await fs.readFile(path.join(dir, STATE_FILE), "utf8");
+    const parsed = JSON.parse(raw) as BackupState;
+    if (parsed && parsed.version === 1 && parsed.tables) return parsed;
+  } catch {
+    /* first run */
+  }
+  return { version: 1, tables: {} };
+}
+
+async function saveState(dir: string, state: BackupState): Promise<void> {
+  await fs.writeFile(path.join(dir, STATE_FILE), JSON.stringify(state, null, 2), "utf8");
 }
 
 async function listPublicTables(): Promise<string[]> {
@@ -60,16 +119,96 @@ async function listPublicTables(): Promise<string[]> {
   return res.rows.map((r) => r.tablename);
 }
 
-async function dumpTable(table: string): Promise<string> {
-  // Quote identifier safely
-  const qTable = `"${table.replace(/"/g, '""')}"`;
-  const res = await pool.query(`SELECT * FROM ${qTable}`);
-  if (res.rows.length === 0) {
-    return `-- TABLE ${table}: 0 rows\n`;
+async function getTableColumns(table: string): Promise<string[]> {
+  const res = await pool.query<{ column_name: string }>(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = $1
+     ORDER BY ordinal_position`,
+    [table],
+  );
+  return res.rows.map((r) => r.column_name);
+}
+
+function pickTimeColumn(columns: string[]): string | undefined {
+  const lower = new Map(columns.map((c) => [c.toLowerCase(), c]));
+  for (const cand of TIME_COLUMNS) {
+    const hit = lower.get(cand);
+    if (hit) return hit;
   }
-  const cols = res.fields.map((f) => `"${f.name.replace(/"/g, '""')}"`);
-  const colList = cols.join(", ");
-  const lines: string[] = [`-- TABLE ${table}: ${res.rows.length} rows`, `TRUNCATE TABLE ${qTable} CASCADE;`];
+  return undefined;
+}
+
+function pickIdColumn(columns: string[]): string | undefined {
+  const lower = new Map(columns.map((c) => [c.toLowerCase(), c]));
+  for (const cand of ["id", "user_id"]) {
+    if (lower.has(cand)) return lower.get(cand);
+  }
+  return columns[0];
+}
+
+interface DumpResult {
+  sql: string;
+  rowCount: number;
+  newState: TableState;
+  skipped: boolean;
+}
+
+async function dumpTableIncremental(
+  table: string,
+  prev: TableState | undefined,
+  mode: BackupMode,
+): Promise<DumpResult> {
+  const columns = await getTableColumns(table);
+  if (columns.length === 0) {
+    return {
+      sql: `-- TABLE ${table}: no columns\n`,
+      rowCount: 0,
+      newState: prev ?? {},
+      skipped: true,
+    };
+  }
+
+  const timeCol = pickTimeColumn(columns);
+  const idCol = pickIdColumn(columns);
+  const qTable = qIdent(table);
+  const colList = columns.map(qIdent).join(", ");
+
+  let query = `SELECT * FROM ${qTable}`;
+  const params: unknown[] = [];
+
+  if (mode === "incremental" && prev) {
+    if (timeCol && prev.since) {
+      params.push(prev.since);
+      query += ` WHERE ${qIdent(timeCol)} > $1::timestamptz`;
+    } else if (idCol && typeof prev.maxId === "number") {
+      params.push(prev.maxId);
+      query += ` WHERE ${qIdent(idCol)} > $1`;
+    }
+  }
+
+  // Prefer stable order for id tracking
+  if (timeCol) query += ` ORDER BY ${qIdent(timeCol)} ASC`;
+  else if (idCol) query += ` ORDER BY ${qIdent(idCol)} ASC`;
+
+  const res = await pool.query(query, params);
+
+  if (res.rows.length === 0) {
+    return {
+      sql: `-- TABLE ${table}: 0 new rows (already backed up)\n`,
+      rowCount: 0,
+      newState: prev ?? { timeColumn: timeCol, idColumn: idCol },
+      skipped: true,
+    };
+  }
+
+  const lines: string[] = [
+    `-- TABLE ${table}: ${res.rows.length} ${mode === "full" ? "rows" : "new/changed rows"}`,
+  ];
+
+  if (mode === "full") {
+    lines.push(`TRUNCATE TABLE ${qTable} CASCADE;`);
+  }
 
   const batchSize = 100;
   for (let i = 0; i < res.rows.length; i += batchSize) {
@@ -80,19 +219,62 @@ async function dumpTable(table: string): Promise<string> {
         return `(${vals.join(", ")})`;
       })
       .join(",\n  ");
-    lines.push(`INSERT INTO ${qTable} (${colList}) VALUES\n  ${values};`);
+
+    if (mode === "full") {
+      lines.push(`INSERT INTO ${qTable} (${colList}) VALUES\n  ${values};`);
+    } else {
+      // Incremental: upsert-friendly insert; skip exact duplicates on primary key when possible
+      lines.push(
+        `INSERT INTO ${qTable} (${colList}) VALUES\n  ${values}\nON CONFLICT DO NOTHING;`,
+      );
+    }
   }
   lines.push("");
-  return lines.join("\n");
-}
 
-async function ensureDir(dir: string): Promise<void> {
-  await fs.mkdir(dir, { recursive: true });
+  // Advance watermark
+  const newState: TableState = {
+    timeColumn: timeCol,
+    idColumn: idCol,
+  };
+
+  if (timeCol) {
+    let maxTs: Date | null = null;
+    for (const row of res.rows) {
+      const v = row[timeCol];
+      if (v == null) continue;
+      const d = v instanceof Date ? v : new Date(String(v));
+      if (!Number.isNaN(d.getTime()) && (!maxTs || d > maxTs)) maxTs = d;
+    }
+    if (maxTs) newState.since = maxTs.toISOString();
+    else if (prev?.since) newState.since = prev.since;
+  }
+
+  if (idCol) {
+    let maxId = prev?.maxId ?? Number.NEGATIVE_INFINITY;
+    for (const row of res.rows) {
+      const v = Number(row[idCol]);
+      if (Number.isFinite(v) && v > maxId) maxId = v;
+    }
+    if (Number.isFinite(maxId) && maxId !== Number.NEGATIVE_INFINITY) {
+      newState.maxId = maxId;
+    } else if (typeof prev?.maxId === "number") {
+      newState.maxId = prev.maxId;
+    }
+  }
+
+  return {
+    sql: lines.join("\n"),
+    rowCount: res.rows.length,
+    newState,
+    skipped: false,
+  };
 }
 
 async function pruneOldBackups(dir: string): Promise<void> {
   const entries = await fs.readdir(dir).catch(() => [] as string[]);
-  const sqlFiles = entries.filter((n) => n.endsWith(".sql") && n.startsWith("crescent-"));
+  const sqlFiles = entries.filter(
+    (n) => n.endsWith(".sql") && (n.startsWith("crescent-") || n.startsWith("crescent-inc-") || n.startsWith("crescent-full-")),
+  );
   const withStat: Array<{ name: string; mtime: number }> = [];
   for (const name of sqlFiles) {
     try {
@@ -103,8 +285,7 @@ async function pruneOldBackups(dir: string): Promise<void> {
     }
   }
   withStat.sort((a, b) => b.mtime - a.mtime);
-  const toDelete = withStat.slice(MAX_KEEP);
-  for (const f of toDelete) {
+  for (const f of withStat.slice(MAX_KEEP)) {
     try {
       await fs.unlink(path.join(dir, f.name));
       logger.info({ file: f.name }, "Pruned old backup");
@@ -114,24 +295,35 @@ async function pruneOldBackups(dir: string): Promise<void> {
   }
 }
 
-export async function createBackup(reason = "manual"): Promise<BackupInfo> {
+export async function createBackup(
+  reason = "manual",
+  mode: BackupMode = "incremental",
+): Promise<BackupInfo> {
   const dir = getBackupDir();
   await ensureDir(dir);
+
+  const state = await loadState(dir);
+  // First-ever run with incremental → do a full baseline so watermarks are correct
+  const effectiveMode: BackupMode =
+    mode === "incremental" && Object.keys(state.tables).length === 0 ? "full" : mode;
 
   const stamp = new Date()
     .toISOString()
     .replace(/[:.]/g, "-")
     .replace("T", "_")
     .replace(/Z$/, "Z");
-  const filename = `crescent-${stamp}.sql`;
+  const prefix = effectiveMode === "full" ? "crescent-full" : "crescent-inc";
+  const filename = `${prefix}-${stamp}.sql`;
   const filePath = path.join(dir, filename);
 
   const tables = await listPublicTables();
   const header = [
-    `-- Crescent PostgreSQL logical backup`,
+    `-- Crescent PostgreSQL ${effectiveMode} backup`,
     `-- Created: ${new Date().toISOString()}`,
     `-- Reason: ${reason}`,
-    `-- Tables: ${tables.length}`,
+    `-- Mode: ${effectiveMode}${mode !== effectiveMode ? ` (requested ${mode}, first run baseline)` : ""}`,
+    `-- Storage: ${dir}`,
+    `-- Tables scanned: ${tables.length}`,
     `-- Restore tip: psql "$DATABASE_URL" -f ${filename}`,
     ``,
     `BEGIN;`,
@@ -139,28 +331,77 @@ export async function createBackup(reason = "manual"): Promise<BackupInfo> {
   ].join("\n");
 
   const parts: string[] = [header];
+  let rowsDumped = 0;
+  let tablesDumped = 0;
+  let tablesSkipped = 0;
+  const nextTables: Record<string, TableState> = { ...state.tables };
+
   for (const table of tables) {
     try {
-      parts.push(await dumpTable(table));
+      const result = await dumpTableIncremental(table, state.tables[table], effectiveMode);
+      parts.push(result.sql);
+      if (result.skipped) {
+        tablesSkipped++;
+      } else {
+        tablesDumped++;
+        rowsDumped += result.rowCount;
+      }
+      nextTables[table] = result.newState;
     } catch (err) {
       logger.error({ err, table }, "Failed to dump table");
-      parts.push(`-- ERROR dumping table ${table}: ${err instanceof Error ? err.message : String(err)}\n`);
+      parts.push(
+        `-- ERROR dumping table ${table}: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
     }
   }
+
   parts.push(`COMMIT;\n`);
 
+  const empty = effectiveMode === "incremental" && rowsDumped === 0;
   const content = parts.join("\n");
   await fs.writeFile(filePath, content, "utf8");
+
+  // Only advance watermarks when we successfully wrote the file
+  const nowIso = new Date().toISOString();
+  const newState: BackupState = {
+    version: 1,
+    tables: nextTables,
+    lastFullAt: effectiveMode === "full" ? nowIso : state.lastFullAt,
+    lastIncrementalAt: effectiveMode === "incremental" ? nowIso : state.lastIncrementalAt,
+  };
+  if (effectiveMode === "full") {
+    newState.lastFullAt = nowIso;
+    // After full, incremental cursor is current
+    newState.lastIncrementalAt = nowIso;
+  }
+  await saveState(dir, newState);
   await pruneOldBackups(dir);
 
   const st = await fs.stat(filePath);
-  logger.info({ filename, sizeBytes: st.size, tables: tables.length, reason }, "Database backup created");
+  logger.info(
+    {
+      filename,
+      sizeBytes: st.size,
+      mode: effectiveMode,
+      rowsDumped,
+      tablesDumped,
+      tablesSkipped,
+      reason,
+      dir,
+    },
+    "Database backup created",
+  );
 
   return {
     filename,
     path: filePath,
     sizeBytes: st.size,
     createdAt: st.mtime,
+    mode: effectiveMode,
+    tablesDumped,
+    rowsDumped,
+    tablesSkipped,
+    empty,
   };
 }
 
@@ -170,15 +411,22 @@ export async function listBackups(): Promise<BackupInfo[]> {
   const entries = await fs.readdir(dir).catch(() => [] as string[]);
   const out: BackupInfo[] = [];
   for (const name of entries) {
-    if (!name.endsWith(".sql") || !name.startsWith("crescent-")) continue;
+    if (!name.endsWith(".sql")) continue;
+    if (!name.startsWith("crescent-")) continue;
     try {
       const full = path.join(dir, name);
       const st = await fs.stat(full);
+      const mode: BackupMode = name.includes("-full-") ? "full" : "incremental";
       out.push({
         filename: name,
         path: full,
         sizeBytes: st.size,
         createdAt: st.mtime,
+        mode,
+        tablesDumped: 0,
+        rowsDumped: 0,
+        tablesSkipped: 0,
+        empty: false,
       });
     } catch {
       /* skip */
@@ -188,7 +436,23 @@ export async function listBackups(): Promise<BackupInfo[]> {
   return out;
 }
 
-/** Resolve a backup filename safely (no path traversal). */
+export async function getBackupStatus(): Promise<{
+  dir: string;
+  lastFullAt?: string;
+  lastIncrementalAt?: string;
+  tableCount: number;
+}> {
+  const dir = getBackupDir();
+  await ensureDir(dir);
+  const state = await loadState(dir);
+  return {
+    dir,
+    lastFullAt: state.lastFullAt,
+    lastIncrementalAt: state.lastIncrementalAt,
+    tableCount: Object.keys(state.tables).length,
+  };
+}
+
 export function resolveBackupFile(filename: string): string | null {
   if (!filename || filename.includes("..") || filename.includes("/") || filename.includes("\\")) {
     return null;
@@ -204,7 +468,9 @@ export function formatBytes(n: number): string {
 }
 
 export function buildDownloadUrl(filename: string): string | null {
-  const base = process.env.RENDER_EXTERNAL_URL?.replace(/\/$/, "") || process.env.PUBLIC_BASE_URL?.replace(/\/$/, "");
+  const base =
+    process.env.RENDER_EXTERNAL_URL?.replace(/\/$/, "") ||
+    process.env.PUBLIC_BASE_URL?.replace(/\/$/, "");
   if (!base) return null;
   const token = getBackupToken();
   return `${base}/backups/download?token=${encodeURIComponent(token)}&file=${encodeURIComponent(filename)}`;
@@ -212,10 +478,9 @@ export function buildDownloadUrl(filename: string): string | null {
 
 let schedulerStarted = false;
 
-/**
- * Daily backup at 03:00 Africa/Nairobi (same style as other Crescent schedulers).
- */
-export function startBackupScheduler(onComplete?: (info: BackupInfo) => void | Promise<void>): void {
+export function startBackupScheduler(
+  onComplete?: (info: BackupInfo) => void | Promise<void>,
+): void {
   if (schedulerStarted) return;
   schedulerStarted = true;
 
@@ -223,7 +488,7 @@ export function startBackupScheduler(onComplete?: (info: BackupInfo) => void | P
     const delay = msUntilNextNairobiTime(3, 0);
     setTimeout(async () => {
       try {
-        const info = await createBackup("scheduled-daily");
+        const info = await createBackup("scheduled-daily", "incremental");
         if (onComplete) await onComplete(info);
       } catch (err) {
         logger.error({ err }, "Scheduled database backup failed");

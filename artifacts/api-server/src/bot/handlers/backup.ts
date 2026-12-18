@@ -1,7 +1,11 @@
 /**
  * Owner-only database backup commands.
- * /backup  — run a backup now and send the file (or a download link)
- * /backups — list recent backups on the server
+ *
+ * /backup          — incremental (only new data since last backup)
+ * /backup full     — full baseline dump of everything
+ * /backups         — list files on the configured storage path
+ * /backupstatus    — show storage path + last backup times
+ * /getbackup name  — re-send a file
  */
 
 import { InputFile } from "grammy";
@@ -15,9 +19,72 @@ import {
   buildDownloadUrl,
   resolveBackupFile,
   startBackupScheduler,
+  getBackupStatus,
+  getBackupDir,
+  type BackupMode,
 } from "../../lib/db-backup";
 
-const TELEGRAM_MAX_DOC = 45 * 1024 * 1024; // stay under 50MB limit
+const TELEGRAM_MAX_DOC = 45 * 1024 * 1024;
+
+async function sendBackupResult(
+  ctx: { chat?: { id: number } | undefined; api: MyBot["api"]; reply: MyBot["api"]["sendMessage"] extends never ? never : any; replyWithDocument: any },
+  statusMessageId: number,
+  info: Awaited<ReturnType<typeof createBackup>>,
+): Promise<void> {
+  const size = formatBytes(info.sizeBytes);
+  const when = info.createdAt.toLocaleString("en-KE", {
+    timeZone: "Africa/Nairobi",
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+
+  let body =
+    `💾 BACKUP READY\n━━━━━━━━━━━━━━━━━━\n\n` +
+    `Mode: ${info.mode === "full" ? "FULL baseline" : "INCREMENTAL (new data only)"}\n` +
+    `File: ${info.filename}\n` +
+    `Size: ${size}\n` +
+    `Rows written: ${info.rowsDumped}\n` +
+    `Tables with new data: ${info.tablesDumped}\n` +
+    `Tables already up to date: ${info.tablesSkipped}\n` +
+    `Storage: ${getBackupDir()}\n` +
+    `Time: ${when} (Nairobi)\n`;
+
+  if (info.empty) {
+    body += `\n✅ Nothing new since the last backup — no duplicate data saved.`;
+  }
+
+  const url = buildDownloadUrl(info.filename);
+  if (url) body += `\n\nDownload:\n${url}`;
+
+  const chatId = ctx.chat!.id;
+  await ctx.api.editMessageText(chatId, statusMessageId, body).catch(async () => {
+    await ctx.api.sendMessage(chatId, body);
+  });
+
+  if (info.empty) return;
+
+  if (info.sizeBytes <= TELEGRAM_MAX_DOC) {
+    try {
+      await ctx.replyWithDocument(new InputFile(info.path, info.filename), {
+        caption: `💾 ${info.filename} (${size}) · ${info.mode}\nSave this on your computer.`,
+      });
+    } catch (sendErr) {
+      logger.warn({ err: sendErr }, "Could not send backup document via Telegram");
+      await ctx.api.sendMessage(
+        chatId,
+        "⚠️ Could not attach the file in Telegram. Use the download link, or copy from the server storage path.",
+      );
+    }
+  } else {
+    await ctx.api.sendMessage(
+      chatId,
+      `⚠️ File is ${size} — too large for Telegram.\n` +
+        (url
+          ? "Open the download link on your computer."
+          : "Set RENDER_EXTERNAL_URL / PUBLIC_BASE_URL, or copy from BACKUP_DIR on the server."),
+    );
+  }
+}
 
 export function registerBackupHandlers(bot: MyBot): void {
   bot.command("backup", async (ctx) => {
@@ -26,50 +93,18 @@ export function registerBackupHandlers(bot: MyBot): void {
       return;
     }
 
-    const status = await ctx.reply("💾 Creating database backup…");
+    const arg = (typeof ctx.match === "string" ? ctx.match.trim() : "").toLowerCase();
+    const mode: BackupMode = arg === "full" || arg === "all" ? "full" : "incremental";
+
+    const status = await ctx.reply(
+      mode === "full"
+        ? "💾 Creating FULL baseline backup…"
+        : "💾 Creating INCREMENTAL backup (new data only)…",
+    );
+
     try {
-      const info = await createBackup(`manual:${ctx.from.id}`);
-      const size = formatBytes(info.sizeBytes);
-      const when = info.createdAt.toLocaleString("en-KE", {
-        timeZone: "Africa/Nairobi",
-        dateStyle: "medium",
-        timeStyle: "short",
-      });
-
-      let body =
-        `💾 BACKUP READY\n━━━━━━━━━━━━━━━━━━\n\n` +
-        `File: ${info.filename}\n` +
-        `Size: ${size}\n` +
-        `Time: ${when} (Nairobi)\n`;
-
-      const url = buildDownloadUrl(info.filename);
-      if (url) {
-        body += `\nDownload link (tokenized):\n${url}\n`;
-      }
-
-      await ctx.api
-        .editMessageText(ctx.chat!.id, status.message_id, body)
-        .catch(() => ctx.reply(body));
-
-      if (info.sizeBytes <= TELEGRAM_MAX_DOC) {
-        try {
-          await ctx.replyWithDocument(new InputFile(info.path, info.filename), {
-            caption: `💾 ${info.filename} (${size})\nSave this file to your computer.`,
-          });
-        } catch (sendErr) {
-          logger.warn({ err: sendErr }, "Could not send backup document via Telegram");
-          await ctx.reply(
-            "⚠️ Could not attach the file in Telegram (size or API limit). Use the download link above, or pull from the server backups/ folder.",
-          );
-        }
-      } else {
-        await ctx.reply(
-          `⚠️ File is ${size} — too large for Telegram document upload.\n` +
-            (url
-              ? "Use the download link above on your computer."
-              : "Set RENDER_EXTERNAL_URL or PUBLIC_BASE_URL so download links work, or copy from the server backups/ directory."),
-        );
-      }
+      const info = await createBackup(`manual:${ctx.from.id}`, mode);
+      await sendBackupResult(ctx as any, status.message_id, info);
     } catch (err) {
       logger.error({ err }, "/backup failed");
       await ctx.api
@@ -92,14 +127,15 @@ export function registerBackupHandlers(bot: MyBot): void {
 
     try {
       const list = await listBackups();
+      const dir = getBackupDir();
       if (list.length === 0) {
         await ctx.reply(
-          "💾 No backups yet\n━━━━━━━━━━━━━━━━━━\n\nRun /backup to create one.\nDaily automatic backups also run at 03:00 Nairobi.",
+          `💾 No backups yet\n━━━━━━━━━━━━━━━━━━\n\nStorage: ${dir}\n\nRun /backup (incremental) or /backup full.`,
         );
         return;
       }
 
-      let text = `💾 BACKUPS (${list.length})\n━━━━━━━━━━━━━━━━━━\n\n`;
+      let text = `💾 BACKUPS (${list.length})\nStorage: ${dir}\n━━━━━━━━━━━━━━━━━━\n\n`;
       for (const b of list.slice(0, 12)) {
         const when = b.createdAt.toLocaleString("en-KE", {
           timeZone: "Africa/Nairobi",
@@ -108,16 +144,45 @@ export function registerBackupHandlers(bot: MyBot): void {
           hour: "2-digit",
           minute: "2-digit",
         });
-        text += `• ${b.filename}\n  ${formatBytes(b.sizeBytes)} — ${when}\n`;
+        text += `• [${b.mode}] ${b.filename}\n  ${formatBytes(b.sizeBytes)} — ${when}\n`;
         const url = buildDownloadUrl(b.filename);
         if (url) text += `  ${url}\n`;
         text += `\n`;
       }
-      text += `Tip: /backup creates a new dump and tries to send the file here.`;
+      text += `Commands:\n/backup — new data only\n/backup full — everything\n/backupstatus — path + last times`;
       await ctx.reply(text.slice(0, 4000));
     } catch (err) {
       logger.error({ err }, "/backups failed");
       await ctx.reply(`❌ Could not list backups\n${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  bot.command("backupstatus", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.reply("⛔ Owner-only command.");
+      return;
+    }
+    try {
+      const s = await getBackupStatus();
+      const fmt = (iso?: string) =>
+        iso
+          ? new Date(iso).toLocaleString("en-KE", {
+              timeZone: "Africa/Nairobi",
+              dateStyle: "medium",
+              timeStyle: "short",
+            })
+          : "never";
+      await ctx.reply(
+        `💾 BACKUP STATUS\n━━━━━━━━━━━━━━━━━━\n\n` +
+          `Storage path:\n${s.dir}\n\n` +
+          `Last full: ${fmt(s.lastFullAt)}\n` +
+          `Last incremental: ${fmt(s.lastIncrementalAt)}\n` +
+          `Tables tracked: ${s.tableCount}\n\n` +
+          `Set path with env BACKUP_DIR on the host.\n` +
+          `/backup = only what changed since last run.`,
+      );
+    } catch (err) {
+      await ctx.reply(`❌ ${err instanceof Error ? err.message : String(err)}`);
     }
   });
 
@@ -143,7 +208,7 @@ export function registerBackupHandlers(bot: MyBot): void {
         const url = buildDownloadUrl(name);
         await ctx.reply(
           `⚠️ Too large for Telegram (${formatBytes(st.size)}).\n` +
-            (url ? `Download:\n${url}` : "Use the server backups/ folder or set PUBLIC_BASE_URL."),
+            (url ? `Download:\n${url}` : "Copy from BACKUP_DIR on the server."),
         );
         return;
       }
@@ -162,12 +227,19 @@ export function startBackupJobs(bot: MyBot): void {
     const ownerId = ownerRaw ? parseInt(String(ownerRaw).split(/[,\s]+/)[0]!, 10) : 0;
     if (!ownerId) return;
     try {
+      if (info.empty) {
+        await bot.api.sendMessage(
+          ownerId,
+          `💾 Daily incremental backup\n━━━━━━━━━━━━━━━━━━\n\nNothing new since last backup — skipped duplicate data.`,
+        );
+        return;
+      }
       const url = buildDownloadUrl(info.filename);
       await bot.api.sendMessage(
         ownerId,
-        `💾 Daily backup complete\n━━━━━━━━━━━━━━━━━━\n\n` +
+        `💾 Daily incremental backup\n━━━━━━━━━━━━━━━━━━\n\n` +
           `${info.filename}\n` +
-          `Size: ${formatBytes(info.sizeBytes)}\n` +
+          `Rows: ${info.rowsDumped} · Size: ${formatBytes(info.sizeBytes)}\n` +
           (url ? `\n${url}` : "\nRun /backup or /backups in the bot."),
       );
     } catch (err) {
