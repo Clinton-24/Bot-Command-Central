@@ -47,3 +47,8 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# Database backups (SQL dumps — do not commit)
+backups/
+**/backups/
+*.sql.bak
