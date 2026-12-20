@@ -136,6 +136,10 @@ export function registerMenuHandlers(bot: MyBot): void {
         return next();
       }
       if (ctx.session.crescentMode || action === "hexagon:input" || action === "hexagon:imagine") {
+        // Empty body (e.g. sticker) — ignore without killing mode
+        if (!text) return;
+        const { enableCrescentChat } = await import("./hexagon");
+        enableCrescentChat(ctx);
         await handleHexagonMessage(ctx, text);
         return;
       }

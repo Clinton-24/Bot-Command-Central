@@ -35,7 +35,8 @@ import type { TaskType } from "../../lib/model-config";
 const inFlightUpdates = new Set<string>();
 const recentlyHandled = new Map<string, number>();
 const DEDUPE_TTL_MS = 120_000;
-const userInFlight = new Set<number>();
+const userInFlight = new Map<number, number>(); // userId -> startedAt
+const USER_INFLIGHT_TTL_MS = 90_000;
 
 function claimUpdate(key: string): boolean {
   const now = Date.now();
@@ -50,6 +51,24 @@ function claimUpdate(key: string): boolean {
 function releaseUpdate(key: string, success: boolean): void {
   inFlightUpdates.delete(key);
   if (success) recentlyHandled.set(key, Date.now());
+}
+
+function isUserBusy(userId: number): boolean {
+  const started = userInFlight.get(userId);
+  if (started == null) return false;
+  if (Date.now() - started > USER_INFLIGHT_TTL_MS) {
+    clearUserBusy(userId);
+    return false;
+  }
+  return true;
+}
+
+function markUserBusy(userId: number): void {
+  userInFlight.set(userId, Date.now());
+}
+
+function clearUserBusy(userId: number): void {
+  clearUserBusy(userId);
 }
 
 let shopContextCache: { at: number; text: string } | null = null;
@@ -326,7 +345,7 @@ export async function handleHexagonMessage(
   }
   if (!(await checkCrescentAccess(ctx))) return;
 
-  if (userInFlight.has(userId)) {
+  if (isUserBusy(userId)) {
     await ctx.reply("⏳ Still working on your previous message — one moment.").catch(() => {});
     return;
   }
@@ -347,7 +366,7 @@ export async function handleHexagonMessage(
     trimmed = trimmed.slice(0, MAX_INPUT) + "\n\n[…truncated — message was very long]";
   }
 
-  userInFlight.add(userId);
+  markUserBusy(userId);
   enableCrescentChat(ctx);
   let thinkingId: number | undefined;
   try {
@@ -388,6 +407,8 @@ export async function handleHexagonMessage(
         await ctx.reply(part).catch(() => {});
       }
     }
+    // Keep chat mode alive after vision/text so follow-up messages still route to Crescent
+    enableCrescentChat(ctx);
   } catch (err) {
     logger.error({ err, userId }, "handleHexagonMessage failed");
     if (thinkingId) await ctx.api.deleteMessage(ctx.chat!.id, thinkingId).catch(() => {});
@@ -396,7 +417,7 @@ export async function handleHexagonMessage(
     );
   } finally {
     releaseUpdate(dedupeKey, true);
-    userInFlight.delete(userId);
+    clearUserBusy(userId);
   }
 }
 

@@ -145,6 +145,29 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
     const aiLimit = targetTier === "premium" ? PREMIUM_AI_LIMIT : VIP_AI_LIMIT;
     const addrs = await getPaymentAddresses();
     const hasCryptoBot = !!process.env.CRYPTOBOT_API_TOKEN;
+    const hasManual =
+      !!(addrs?.bnb || addrs?.trc20 || addrs?.btc || addrs?.eth);
+
+    if (!hasCryptoBot && !hasManual) {
+      const msg =
+        `⚠️ *Payments not configured*\n━━━━━━━━━━━━━━━━━━\n\n` +
+        `CryptoBot token and on-chain wallets are both missing.\n\n` +
+        `*Owner setup on Render:*\n` +
+        `• \`CRYPTOBOT_API_TOKEN\` — for @CryptoBot auto-pay\n` +
+        `• Payment wallets in owner payment settings / DB\n\n` +
+        `Until then, owner can still grant access with /access or /settier.`;
+      try {
+        await ctx.editMessageText(msg, {
+          parse_mode: "Markdown",
+          reply_markup: new InlineKeyboard().text("🔙 Plans", "sub:panel"),
+        });
+      } catch {
+        await ctx.reply(msg.replace(/[*_`]/g, ""), {
+          reply_markup: new InlineKeyboard().text("🔙 Plans", "sub:panel"),
+        });
+      }
+      return;
+    }
 
     if (hasCryptoBot) {
       try {
