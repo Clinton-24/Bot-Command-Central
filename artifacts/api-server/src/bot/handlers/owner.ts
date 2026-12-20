@@ -15,44 +15,127 @@ import { logger } from "../../lib/logger";
 import { getKillStatus, activateKill, deactivateKill } from "./kill";
 import { isGmailOAuthAppConfigured } from "../../lib/gmail";
 
+async function safeCount(label: string, fn: () => Promise<{ n: number }[]>): Promise<number> {
+  try {
+    const rows = await fn();
+    return Number(rows?.[0]?.n ?? 0);
+  } catch (err) {
+    logger.warn({ err, label }, "stats count failed");
+    return -1; // signal unavailable
+  }
+}
+
+async function countSql(sql: string): Promise<number> {
+  try {
+    const r = await pool.query<{ n: string | number }>(sql);
+    return Number(r.rows[0]?.n ?? 0);
+  } catch (err) {
+    logger.warn({ err, sql }, "stats SQL count failed");
+    return -1;
+  }
+}
+
+function fmtN(n: number): string {
+  return n < 0 ? "?" : String(n);
+}
+
 async function buildAnalyticsText(): Promise<string> {
   const [
-    [userCount],
-    [totalOrders],
-    [pendingOrders],
-    [claimedOrders],
-    [confirmedOrders],
-    [cancelledOrders],
-    [activeProducts],
-    [totalProducts],
+    users,
+    totalOrders,
+    pendingOrders,
+    claimedOrders,
+    confirmedOrders,
+    cancelledOrders,
+    activeProducts,
+    totalProducts,
   ] = await Promise.all([
-    db.select({ n: count() }).from(usersTable),
-    db.select({ n: count() }).from(ordersTable),
-    db.select({ n: count() }).from(ordersTable).where(eq(ordersTable.status, "pending")),
-    db.select({ n: count() }).from(ordersTable).where(eq(ordersTable.status, "claimed")),
-    db.select({ n: count() }).from(ordersTable).where(eq(ordersTable.status, "confirmed")),
-    db.select({ n: count() }).from(ordersTable).where(eq(ordersTable.status, "cancelled")),
-    db.select({ n: count() }).from(productsTable).where(eq(productsTable.isActive, true)),
-    db.select({ n: count() }).from(productsTable),
+    safeCount("users", () => db.select({ n: count() }).from(usersTable)),
+    safeCount("orders", () => db.select({ n: count() }).from(ordersTable)),
+    safeCount("orders_pending", () =>
+      db.select({ n: count() }).from(ordersTable).where(eq(ordersTable.status, "pending")),
+    ),
+    safeCount("orders_claimed", () =>
+      db.select({ n: count() }).from(ordersTable).where(eq(ordersTable.status, "claimed")),
+    ),
+    safeCount("orders_confirmed", () =>
+      db.select({ n: count() }).from(ordersTable).where(eq(ordersTable.status, "confirmed")),
+    ),
+    safeCount("orders_cancelled", () =>
+      db.select({ n: count() }).from(ordersTable).where(eq(ordersTable.status, "cancelled")),
+    ),
+    safeCount("products_active", () =>
+      db.select({ n: count() }).from(productsTable).where(eq(productsTable.isActive, true)),
+    ),
+    safeCount("products_total", () => db.select({ n: count() }).from(productsTable)),
   ]);
 
-  let approved = 0;
+  // Access tiers — prefer SQL aggregates so a huge access table cannot blow up the process
+  let approved = -1;
+  let freeN = -1;
+  let premiumN = -1;
+  let vipN = -1;
+  let blockedN = -1;
+  let pendingN = -1;
   try {
-    const accessRows = await db.select().from(accessTable);
-    approved = accessRows.filter((r) => r.isApproved && r.tier !== "blocked").length;
-  } catch { /* ignore */ }
+    const r = await pool.query<{
+      approved: string;
+      free: string;
+      premium: string;
+      vip: string;
+      blocked: string;
+      pending: string;
+    }>(
+      `SELECT
+         COUNT(*) FILTER (WHERE COALESCE(is_approved, false) = true AND COALESCE(tier, 'free') IS DISTINCT FROM 'blocked')::text AS approved,
+         COUNT(*) FILTER (WHERE COALESCE(tier, 'free') = 'free' AND COALESCE(is_approved, false) = true)::text AS free,
+         COUNT(*) FILTER (WHERE tier = 'premium' AND COALESCE(is_approved, false) = true)::text AS premium,
+         COUNT(*) FILTER (WHERE tier = 'vip' AND COALESCE(is_approved, false) = true)::text AS vip,
+         COUNT(*) FILTER (WHERE tier = 'blocked')::text AS blocked,
+         COUNT(*) FILTER (WHERE COALESCE(is_pending, false) = true AND COALESCE(is_approved, false) = false)::text AS pending
+       FROM access`,
+    );
+    const row = r.rows[0];
+    approved = Number(row?.approved ?? 0);
+    freeN = Number(row?.free ?? 0);
+    premiumN = Number(row?.premium ?? 0);
+    vipN = Number(row?.vip ?? 0);
+    blockedN = Number(row?.blocked ?? 0);
+    pendingN = Number(row?.pending ?? 0);
+  } catch (err) {
+    logger.warn({ err }, "stats access aggregate failed");
+    try {
+      const accessRows = await db.select().from(accessTable);
+      approved = accessRows.filter((r) => r.isApproved && r.tier !== "blocked").length;
+      freeN = accessRows.filter((r) => r.isApproved && r.tier === "free").length;
+      premiumN = accessRows.filter((r) => r.isApproved && r.tier === "premium").length;
+      vipN = accessRows.filter((r) => r.isApproved && r.tier === "vip").length;
+      blockedN = accessRows.filter((r) => r.tier === "blocked").length;
+      pendingN = accessRows.filter((r) => r.isPending && !r.isApproved).length;
+    } catch (err2) {
+      logger.warn({ err: err2 }, "stats access fallback failed");
+    }
+  }
+
+  // Fallback user count via SQL if drizzle users table is broken
+  let usersFinal = users;
+  if (usersFinal < 0) usersFinal = await countSql(`SELECT COUNT(*)::int AS n FROM users`);
 
   const kill = getKillStatus();
   const uptimeH = (process.uptime() / 3600).toFixed(1);
+  const cryptoBot = process.env.CRYPTOBOT_API_TOKEN ? "set" : "NOT set";
 
   return (
     `🎛️ ADMIN CONTROL\n━━━━━━━━━━━━━━━━━━\n` +
     `Status: ${kill.killed ? "⛔ KILLED" : "✅ LIVE"}\n` +
     `Uptime: ${uptimeH}h\n` +
-    `Gmail OAuth app: ${isGmailOAuthAppConfigured() ? "configured" : "NOT set"}\n\n` +
-    `👥 Users — Registered: ${userCount?.n ?? 0} | Approved: ${approved}\n` +
-    `📦 Products: ${activeProducts?.n ?? 0} active / ${totalProducts?.n ?? 0} total\n` +
-    `📋 Orders — P:${pendingOrders?.n ?? 0} Cl:${claimedOrders?.n ?? 0} Co:${confirmedOrders?.n ?? 0} Ca:${cancelledOrders?.n ?? 0} T:${totalOrders?.n ?? 0}`
+    `Gmail OAuth: ${isGmailOAuthAppConfigured() ? "configured" : "NOT set"}\n` +
+    `CryptoBot token: ${cryptoBot}\n\n` +
+    `👥 Users — Registered: ${fmtN(usersFinal)} | Approved: ${fmtN(approved)}\n` +
+    `   Tiers — Free: ${fmtN(freeN)} · Premium: ${fmtN(premiumN)} · VIP: ${fmtN(vipN)}\n` +
+    `   Pending: ${fmtN(pendingN)} · Blocked: ${fmtN(blockedN)}\n` +
+    `📦 Products: ${fmtN(activeProducts)} active / ${fmtN(totalProducts)} total\n` +
+    `📋 Orders — P:${fmtN(pendingOrders)} Cl:${fmtN(claimedOrders)} Co:${fmtN(confirmedOrders)} Ca:${fmtN(cancelledOrders)} T:${fmtN(totalOrders)}`
   );
 }
 
@@ -170,7 +253,12 @@ export function registerOwnerHandlers(bot: MyBot): void {
 
   bot.command("stats", async (ctx) => {
     if (!ctx.from || !isOwner(ctx.from.id)) {
-      await ctx.reply("⛔ Owner-only command.");
+      await ctx.reply(
+        "⛔ Owner-only command.\n\n" +
+          `Your ID: \`${ctx.from?.id ?? "?"}\`\n` +
+          "Must match BOT_OWNER_ID on Render.",
+        { parse_mode: "Markdown" },
+      );
       return;
     }
     try {
@@ -178,7 +266,10 @@ export function registerOwnerHandlers(bot: MyBot): void {
       await ctx.reply(text, { reply_markup: adminKeyboard() });
     } catch (err) {
       logger.error({ err }, "stats command error");
-      await ctx.reply("❌ Failed to fetch stats.");
+      const msg = err instanceof Error ? err.message : String(err);
+      await ctx.reply(`❌ Failed to fetch stats.\n\n\`${msg.slice(0, 300)}\``, {
+        parse_mode: "Markdown",
+      });
     }
   });
 
