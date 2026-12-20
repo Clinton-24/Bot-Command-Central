@@ -42,7 +42,32 @@ export async function runMigrations(): Promise<void> {
       ALTER TABLE tier_subscriptions ADD COLUMN IF NOT EXISTS amount NUMERIC(10, 2);
       ALTER TABLE tier_subscriptions ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'pending';
       ALTER TABLE tier_subscriptions ADD COLUMN IF NOT EXISTS payment_tx_hash TEXT;
+      ALTER TABLE tier_subscriptions ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT NOW();
+      ALTER TABLE tier_subscriptions ADD COLUMN IF NOT EXISTS user_id BIGINT;
+      ALTER TABLE tier_subscriptions ADD COLUMN IF NOT EXISTS tier TEXT;
     `);
+
+    // Backfill / relax constraints so inserts never die on legacy rows
+    await client.query(`
+      UPDATE tier_subscriptions SET coin = COALESCE(NULLIF(coin, ''), 'UNKNOWN') WHERE coin IS NULL OR coin = '';
+      UPDATE tier_subscriptions SET address = COALESCE(address, '') WHERE address IS NULL;
+      UPDATE tier_subscriptions SET amount = COALESCE(amount, 0) WHERE amount IS NULL;
+      UPDATE tier_subscriptions SET status = COALESCE(status, 'pending') WHERE status IS NULL;
+      UPDATE tier_subscriptions SET created_at = COALESCE(created_at, NOW()) WHERE created_at IS NULL;
+      UPDATE tier_subscriptions SET reference = 'LEGACY-' || id::text
+        WHERE reference IS NULL OR reference = '';
+    `).catch((e) => logger.warn({ err: e }, "tier_subscriptions backfill warn"));
+
+    await client.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS tier_subscriptions_reference_uidx
+        ON tier_subscriptions (reference);
+    `).catch((e) => logger.warn({ err: e }, "tier_subscriptions reference index warn"));
+
+    await client.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS tier_subscriptions_invoice_id_uidx
+        ON tier_subscriptions (invoice_id)
+        WHERE invoice_id IS NOT NULL;
+    `).catch((e) => logger.warn({ err: e }, "tier_subscriptions invoice index warn"));
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS payment_settings (

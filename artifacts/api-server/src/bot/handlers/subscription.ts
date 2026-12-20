@@ -75,6 +75,53 @@ export async function canAccessFeature(
   return (featureTiers[feature] ?? []).includes(rec.tier);
 }
 
+
+async function insertTierSubscription(row: {
+  userId: number;
+  tier: string;
+  amount: string;
+  coin: string;
+  address: string;
+  reference: string;
+  status?: string;
+}): Promise<{ id: number }> {
+  try {
+    const [r] = await db
+      .insert(tierSubscriptionsTable)
+      .values({
+        userId: row.userId,
+        tier: row.tier,
+        amount: row.amount,
+        coin: row.coin,
+        address: row.address,
+        reference: row.reference,
+        status: row.status ?? "pending",
+      })
+      .returning({ id: tierSubscriptionsTable.id });
+    if (r?.id != null) return r;
+  } catch (err) {
+    logger.warn({ err }, "drizzle tier_subscriptions insert failed — SQL fallback");
+  }
+  const { pool } = await import("@workspace/db");
+  const q = await pool.query<{ id: number }>(
+    `INSERT INTO tier_subscriptions (user_id, tier, amount, coin, address, reference, status, created_at)
+     VALUES ($1, $2, $3::numeric, $4, $5, $6, $7, NOW())
+     RETURNING id`,
+    [
+      row.userId,
+      row.tier,
+      row.amount,
+      row.coin,
+      row.address,
+      row.reference,
+      row.status ?? "pending",
+    ],
+  );
+  const id = q.rows[0]?.id;
+  if (id == null) throw new Error("tier_subscriptions insert returned no id");
+  return { id };
+}
+
 async function getPaymentAddresses(): Promise<{
   bnb?: string;
   trc20?: string;
@@ -173,19 +220,15 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
       try {
         const userId = ctx.from!.id;
         const asset = "USDT" as CryptoBotAsset;
-        const [row] = await db
-          .insert(tierSubscriptionsTable)
-          .values({
-            userId,
-            tier: targetTier,
-            amount: price.toFixed(2),
-            coin: "CRYPTOBOT",
-            address: "cryptobot",
-            reference: `SUB-CB-${userId}-${Date.now()}`,
-            status: "pending",
-          })
-          .returning();
-        if (!row) throw new Error("insert failed");
+        const row = await insertTierSubscription({
+          userId,
+          tier: targetTier,
+          amount: price.toFixed(2),
+          coin: "CRYPTOBOT",
+          address: "cryptobot",
+          reference: `SUB-CB-${userId}-${Date.now()}`,
+          status: "pending",
+        });
         const invoice = await createCryptoBotInvoice({
           asset,
           amount: price,
@@ -298,19 +341,15 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
     const price = TIER_PRICES[tier]?.monthly ?? 10;
     const userId = ctx.from!.id;
     try {
-      const [row] = await db
-        .insert(tierSubscriptionsTable)
-        .values({
-          userId,
-          tier,
-          amount: price.toFixed(2),
-          coin: "CRYPTOBOT",
-          address: "cryptobot",
-          reference: `SUB-CB-${userId}-${Date.now()}`,
-          status: "pending",
-        })
-        .returning();
-      if (!row) throw new Error("insert failed");
+      const row = await insertTierSubscription({
+        userId,
+        tier,
+        amount: price.toFixed(2),
+        coin: "CRYPTOBOT",
+        address: "cryptobot",
+        reference: `SUB-CB-${userId}-${Date.now()}`,
+        status: "pending",
+      });
       const invoice = await createCryptoBotInvoice({
         asset,
         amount: price,
@@ -384,9 +423,9 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
       return;
     }
     const userId = ctx.from!.id;
-    const [row] = await db
-      .insert(tierSubscriptionsTable)
-      .values({
+    let row: { id: number };
+    try {
+      row = await insertTierSubscription({
         userId,
         tier,
         amount: price.toFixed(2),
@@ -394,9 +433,9 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
         address,
         reference: `SUB-M-${userId}-${Date.now()}`,
         status: "pending",
-      })
-      .returning();
-    if (!row) {
+      });
+    } catch (err) {
+      logger.error({ err }, "manual sub insert failed");
       await ctx.reply("Could not create payment. Try again.");
       return;
     }
