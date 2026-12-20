@@ -340,11 +340,30 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
       );
     } catch (err) {
       logger.error({ err }, "sub CryptoBot invoice failed");
-      await ctx
-        .editMessageText("❌ Could not create CryptoBot invoice. Try on-chain or contact owner.", {
+      const detail = err instanceof Error ? err.message : String(err);
+      const hint =
+        /CRYPTOBOT_API_TOKEN|not set/i.test(detail)
+          ? "\n\nOwner: set CRYPTOBOT_API_TOKEN on Render (from @CryptoBot → Crypto Pay)."
+          : /UNAUTHORIZED|401|token/i.test(detail)
+            ? "\n\nOwner: CryptoBot token is invalid or revoked — create a new app token."
+            : "\n\nTry *Other methods* (on-chain) or contact the owner.";
+      const msg =
+        `❌ *Could not create CryptoBot invoice*\n━━━━━━━━━━━━━━━━━━\n\n` +
+        `\`${detail.slice(0, 200)}\`` +
+        hint;
+      try {
+        await ctx.editMessageText(msg, {
+          parse_mode: "Markdown",
+          reply_markup: new InlineKeyboard()
+            .text("Other methods", `sub:methods:${tier}`)
+            .row()
+            .text("🔙 Plans", "sub:panel"),
+        });
+      } catch {
+        await ctx.reply(msg.replace(/[*_`]/g, ""), {
           reply_markup: new InlineKeyboard().text("🔙 Plans", "sub:panel"),
-        })
-        .catch(() => {});
+        });
+      }
     }
   });
 

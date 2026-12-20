@@ -13,6 +13,7 @@ import type { MyBot } from "../index";
 import { isOwner } from "../helpers";
 import { logger } from "../../lib/logger";
 import { getKillStatus, activateKill, deactivateKill } from "./kill";
+import { cryptoBotGetMe } from "./cryptobot";
 import { isGmailOAuthAppConfigured } from "../../lib/gmail";
 
 async function safeCount(label: string, fn: () => Promise<{ n: number }[]>): Promise<number> {
@@ -273,7 +274,26 @@ export function registerOwnerHandlers(bot: MyBot): void {
     }
   });
 
-  bot.command("announce", async (ctx) => {
+    bot.command("cryptopay", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.reply("⛔ Owner-only command.");
+      return;
+    }
+    const tokenSet = Boolean(process.env.CRYPTOBOT_API_TOKEN);
+    const testnet = process.env.CRYPTOBOT_TESTNET === "true";
+    const me = tokenSet ? await cryptoBotGetMe() : null;
+    await ctx.reply(
+      `⚡ CRYPTOBOT STATUS\n━━━━━━━━━━━━━━━━━━\n` +
+        `Token: ${tokenSet ? "set" : "NOT SET"}\n` +
+        `Network: ${testnet ? "TESTNET" : "mainnet"}\n` +
+        `API getMe: ${me ? JSON.stringify(me) : "failed / no token"}\n\n` +
+        `Setup: @CryptoBot → /pay → Create App → copy token →\n` +
+        `Render env CRYPTOBOT_API_TOKEN=...\n` +
+        `Optional: BOT_USERNAME=YourBotWithoutAt`,
+    );
+  });
+
+bot.command("announce", async (ctx) => {
     if (!ctx.from || !isOwner(ctx.from.id)) {
       await ctx.reply("⛔ Owner-only command.");
       return;

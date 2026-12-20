@@ -35,7 +35,9 @@ export type CryptoBotAsset = typeof CRYPTOBOT_ASSETS[number];
 // ── CryptoBot API client ──────────────────────────────────────────────────────
 
 async function cryptoBotRequest<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-  if (!CRYPTOBOT_TOKEN) throw new Error("CRYPTOBOT_API_TOKEN not set on Render.");
+  if (!CRYPTOBOT_TOKEN) {
+    throw new Error("CRYPTOBOT_API_TOKEN is not set on Render. Owner: add it from @CryptoBot → Crypto Pay → Create App.");
+  }
 
   const res = await fetch(`${CRYPTOBOT_API}/${method}`, {
     method: "POST",
@@ -46,13 +48,43 @@ async function cryptoBotRequest<T>(method: string, params: Record<string, unknow
     body: JSON.stringify(params),
   });
 
-  const data = await res.json() as { ok: boolean; result?: T; error?: { code: number; name: string } };
+  let data: { ok?: boolean; result?: T; error?: { code?: number; name?: string } | string };
+  const raw = await res.text();
+  try {
+    data = raw ? (JSON.parse(raw) as typeof data) : {};
+  } catch {
+    throw new Error(`CryptoBot HTTP ${res.status}: non-JSON response (${raw.slice(0, 120)})`);
+  }
 
-  if (!data.ok) {
-    throw new Error(`CryptoBot API error: ${data.error?.name ?? "Unknown"} (${data.error?.code})`);
+  if (!res.ok && data.ok !== true) {
+    const errName =
+      typeof data.error === "string"
+        ? data.error
+        : data.error?.name ?? `HTTP_${res.status}`;
+    const errCode = typeof data.error === "object" ? data.error?.code : undefined;
+    throw new Error(`CryptoBot API error: ${errName}${errCode != null ? ` (${errCode})` : ""}`);
+  }
+
+  if (data.ok === false) {
+    const errName =
+      typeof data.error === "string"
+        ? data.error
+        : data.error?.name ?? "Unknown";
+    const errCode = typeof data.error === "object" ? data.error?.code : undefined;
+    throw new Error(`CryptoBot API error: ${errName}${errCode != null ? ` (${errCode})` : ""}`);
   }
 
   return data.result as T;
+}
+
+/** Quick health check for owner diagnostics */
+export async function cryptoBotGetMe(): Promise<{ app_id?: number; name?: string } | null> {
+  try {
+    return await cryptoBotRequest<{ app_id?: number; name?: string }>("getMe");
+  } catch (err) {
+    logger.warn({ err }, "cryptoBot getMe failed");
+    return null;
+  }
 }
 
 // ── Create invoice ────────────────────────────────────────────────────────────
@@ -97,19 +129,46 @@ export async function createCryptoBotInvoice(params: {
       ? `tier_subscription_${params.subscriptionId}`
       : `order_${params.orderId}`;
 
-  const invoice = await cryptoBotRequest<CryptoBotInvoice>("createInvoice", {
-    asset: params.asset,
+  // Prices in this bot are USD. Use fiat invoices so USDT/TON/BTC all charge ~$amount,
+  // not "20 BTC". Stablecoins still work; CryptoBot converts at pay time.
+  const botUser = (process.env.BOT_USERNAME ?? "").replace(/^@/, "").trim();
+  const body: Record<string, unknown> = {
+    currency_type: "fiat",
+    fiat: "USD",
     amount: params.amount.toFixed(2),
-    description: `${params.productName} — ${reference}`,
-    payload: JSON.stringify(payload),
-    paid_btn_name: "callback",
-    paid_btn_url: `https://t.me/${process.env.BOT_USERNAME ?? "your_bot"}?start=${startParameter}`,
+    accepted_assets: params.asset,
+    description: `${params.productName} — ${reference}`.slice(0, 1024),
+    payload: JSON.stringify(payload).slice(0, 4096),
     allow_comments: false,
-    allow_anonymous: false,
+    allow_anonymous: true,
     expires_in: 3600,
-  });
+  };
+  if (botUser) {
+    body.paid_btn_name = "callback";
+    body.paid_btn_url = `https://t.me/${botUser}?start=${startParameter}`;
+  }
 
-  return invoice;
+  try {
+    return await cryptoBotRequest<CryptoBotInvoice>("createInvoice", body);
+  } catch (err) {
+    // Fallback: crypto amount (USDT-style) if fiat not supported on this app
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.warn({ err: msg, asset: params.asset }, "fiat invoice failed — trying crypto amount");
+    const cryptoBody: Record<string, unknown> = {
+      asset: params.asset,
+      amount: params.amount.toFixed(2),
+      description: `${params.productName} — ${reference}`.slice(0, 1024),
+      payload: JSON.stringify(payload).slice(0, 4096),
+      allow_comments: false,
+      allow_anonymous: true,
+      expires_in: 3600,
+    };
+    if (botUser) {
+      cryptoBody.paid_btn_name = "callback";
+      cryptoBody.paid_btn_url = `https://t.me/${botUser}?start=${startParameter}`;
+    }
+    return await cryptoBotRequest<CryptoBotInvoice>("createInvoice", cryptoBody);
+  }
 }
 
 // ── Check invoice status (polling fallback) ───────────────────────────────────
