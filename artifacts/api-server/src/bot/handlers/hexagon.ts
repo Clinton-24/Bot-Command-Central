@@ -68,7 +68,7 @@ function markUserBusy(userId: number): void {
 }
 
 function clearUserBusy(userId: number): void {
-  clearUserBusy(userId);
+  userInFlight.delete(userId);
 }
 
 let shopContextCache: { at: number; text: string } | null = null;
