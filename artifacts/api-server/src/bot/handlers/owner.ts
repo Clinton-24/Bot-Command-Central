@@ -5,6 +5,7 @@ import {
   ordersTable,
   productsTable,
   paymentRequestsTable,
+  paymentSettingsTable,
   accessTable,
   pool,
 } from "@workspace/db";
@@ -274,7 +275,7 @@ export function registerOwnerHandlers(bot: MyBot): void {
     }
   });
 
-    bot.command("cryptopay", async (ctx) => {
+  bot.command("cryptopay", async (ctx) => {
     if (!ctx.from || !isOwner(ctx.from.id)) {
       await ctx.reply("⛔ Owner-only command.");
       return;
@@ -293,7 +294,138 @@ export function registerOwnerHandlers(bot: MyBot): void {
     );
   });
 
-bot.command("announce", async (ctx) => {
+  // ── Wallet management ───────────────────────────────────────────────────────
+  bot.command("wallets", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.reply("⛔ Owner-only command.");
+      return;
+    }
+    const ownerId = ctx.from.id;
+    try {
+      const [s] = await db
+        .select()
+        .from(paymentSettingsTable)
+        .where(eq(paymentSettingsTable.ownerId, ownerId));
+
+      if (!s) {
+        await ctx.reply(
+          `💰 *PAYMENT WALLETS*\n━━━━━━━━━━━━━━━━━━\n\nNo wallets set yet.\n\nUse /setwallets to add them.`,
+          { parse_mode: "Markdown" },
+        );
+        return;
+      }
+
+      const text =
+        `💰 *PAYMENT WALLETS*\n━━━━━━━━━━━━━━━━━━\n\n` +
+        `💵 *USDT (TRC20)*\n\`${s.trc20Address || "not set"}\`\n\n` +
+        `₿ *BTC*\n\`${s.btcAddress || "not set"}\`\n\n` +
+        `Ξ *ETH*\n\`${s.ethAddress || "not set"}\`\n\n` +
+        `🟡 *BNB*\n\`${s.bnbAddress || "not set"}\`\n\n` +
+        `Update with /setwallets`;
+
+      await ctx.reply(text, { parse_mode: "Markdown" });
+    } catch (err) {
+      logger.error({ err }, "wallets command failed");
+      await ctx.reply("❌ Failed to load wallets.");
+    }
+  });
+
+  bot.command("setwallets", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.reply("⛔ Owner-only command.");
+      return;
+    }
+
+    const raw =
+      (typeof ctx.match === "string" ? ctx.match.trim() : "") ||
+      (ctx.message?.text ?? "").replace(/^\/setwallets(@\w+)?\s*/i, "").trim();
+
+    if (!raw) {
+      await ctx.reply(
+        `💰 *SET WALLETS*\n━━━━━━━━━━━━━━━━━━\n\n` +
+          `Send all in one message like this:\n\n` +
+          `USDT: Txxxxxxxx\n` +
+          `BTC: bc1qxxxxxxxx\n` +
+          `ETH: 0xxxxxxxx\n` +
+          `BNB: 0xxxxxxxx\n\n` +
+          `You can send only the ones you want to update.\n` +
+          `Example:\n/setwallets\nUSDT: TXq9Z6vS5HiRwkxjThbQ9xk4Enm2jZaxjg\nBTC: bc1qg4ppr49pmfwm7lrp8m9n8zl9p47fy5a5ku6at3`,
+        { parse_mode: "Markdown" },
+      );
+      return;
+    }
+
+    const ownerId = ctx.from.id;
+    const lines = raw.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+
+    let trc20: string | undefined;
+    let btc: string | undefined;
+    let eth: string | undefined;
+    let bnb: string | undefined;
+
+    for (const line of lines) {
+      const m = line.match(/^(USDT|TRC20|TRON|BTC|ETH|BNB)\s*[:\-]?\s*(.+)$/i);
+      if (!m) continue;
+      const key = m[1]!.toUpperCase();
+      const addr = m[2]!.trim();
+      if (!addr) continue;
+
+      if (key === "USDT" || key === "TRC20" || key === "TRON") trc20 = addr;
+      else if (key === "BTC") btc = addr;
+      else if (key === "ETH") eth = addr;
+      else if (key === "BNB") bnb = addr;
+    }
+
+    if (!trc20 && !btc && !eth && !bnb) {
+      await ctx.reply(
+        "❌ No valid addresses found.\n\nUse format:\nUSDT: Txxx\nBTC: bc1qxxx\nETH: 0xxx\nBNB: 0xxx",
+      );
+      return;
+    }
+
+    try {
+      const [existing] = await db
+        .select()
+        .from(paymentSettingsTable)
+        .where(eq(paymentSettingsTable.ownerId, ownerId));
+
+      if (existing) {
+        await db
+          .update(paymentSettingsTable)
+          .set({
+            trc20Address: trc20 ?? existing.trc20Address,
+            btcAddress: btc ?? existing.btcAddress,
+            ethAddress: eth ?? existing.ethAddress,
+            bnbAddress: bnb ?? existing.bnbAddress,
+            updatedAt: new Date(),
+          })
+          .where(eq(paymentSettingsTable.ownerId, ownerId));
+      } else {
+        await db.insert(paymentSettingsTable).values({
+          ownerId,
+          trc20Address: trc20 ?? null,
+          btcAddress: btc ?? null,
+          ethAddress: eth ?? null,
+          bnbAddress: bnb ?? null,
+        });
+      }
+
+      const summary =
+        `✅ *Wallets updated*\n━━━━━━━━━━━━━━━━━━\n\n` +
+        (trc20 ? `💵 USDT (TRC20): \`${trc20}\`\n` : "") +
+        (btc ? `₿ BTC: \`${btc}\`\n` : "") +
+        (eth ? `Ξ ETH: \`${eth}\`\n` : "") +
+        (bnb ? `🟡 BNB: \`${bnb}\`\n` : "") +
+        `\nCheck anytime with /wallets`;
+
+      await ctx.reply(summary, { parse_mode: "Markdown" });
+    } catch (err) {
+      logger.error({ err }, "setwallets failed");
+      await ctx.reply("❌ Failed to save wallets. Check logs.");
+    }
+  });
+
+  bot.command("announce", async (ctx) => {
     if (!ctx.from || !isOwner(ctx.from.id)) {
       await ctx.reply("⛔ Owner-only command.");
       return;
