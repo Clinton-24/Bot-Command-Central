@@ -40,11 +40,13 @@ function getOwnerId(): number {
 }
 
 const COIN_INFO: Record<string, { emoji: string }> = {
+  XMR: { emoji: "🟠" },
   USDT: { emoji: "💵" },
   BTC: { emoji: "₿" },
   ETH: { emoji: "Ξ" },
   BNB: { emoji: "🟡" },
-  TRX: { emoji: "🔴" },
+  SOL: { emoji: "🟣" },
+  LTC: { emoji: "🥈" },
 };
 
 const TOR_LINK_PRICE = "10.00";
@@ -74,11 +76,29 @@ async function getAvailableCoins(): Promise<string[]> {
   const [s] = await db.select().from(paymentSettingsTable).where(eq(paymentSettingsTable.ownerId, ownerId));
   if (!s) return [];
   const coins: string[] = [];
+  // Monero first as requested
+  if (s.moneroAddress) coins.push("XMR");
   if (s.trc20Address) coins.push("USDT");
   if (s.btcAddress) coins.push("BTC");
-  if (s.bnbAddress) coins.push("BNB");
   if (s.ethAddress) coins.push("ETH");
+  if (s.bnbAddress) coins.push("BNB");
+  if (s.solAddress) coins.push("SOL");
+  if (s.ltcAddress) coins.push("LTC");
   return coins;
+}
+
+function resolveAddress(settings: typeof paymentSettingsTable.$inferSelect | undefined, coin: string): string | null {
+  if (!settings) return null;
+  switch (coin) {
+    case "XMR": return settings.moneroAddress ?? null;
+    case "USDT": return settings.trc20Address ?? null;
+    case "BTC": return settings.btcAddress ?? null;
+    case "ETH": return settings.ethAddress ?? null;
+    case "BNB": return settings.bnbAddress ?? null;
+    case "SOL": return settings.solAddress ?? null;
+    case "LTC": return settings.ltcAddress ?? null;
+    default: return null;
+  }
 }
 
 function cardShopKeyboard(): InlineKeyboard {
@@ -296,7 +316,7 @@ export function registerCardShopCallbacks(bot: MyBot): void {
     );
   });
 
-  // ── FIXED CryptoBot payment flow ────────────────────────────────────────────
+  // ── CryptoBot payment flow ──────────────────────────────────────────────────
   bot.callbackQuery(/^cardshop:cbpay:(\d+):(.+)$/, async (ctx) => {
     await ctx.answerCallbackQuery("Creating invoice…");
     const productId = parseInt(ctx.match[1]!);
@@ -305,7 +325,6 @@ export function registerCardShopCallbacks(bot: MyBot): void {
     if (!p || !ctx.from) return;
 
     try {
-      // 1. Create order first so we have an orderId
       const [order] = await db
         .insert(ordersTable)
         .values({
@@ -319,7 +338,6 @@ export function registerCardShopCallbacks(bot: MyBot): void {
 
       if (!order) throw new Error("Failed to create order");
 
-      // 2. Create CryptoBot invoice with the correct parameters
       const invoice = await createCryptoBotInvoice({
         asset,
         amount: parseFloat(String(p.price)),
@@ -328,7 +346,6 @@ export function registerCardShopCallbacks(bot: MyBot): void {
         userId: ctx.from.id,
       });
 
-      // 3. Update order with the real invoice id
       await db
         .update(ordersTable)
         .set({ details: `CRYPTOBOT:${asset}:${invoice.invoice_id}` })
@@ -366,7 +383,7 @@ export function registerCardShopCallbacks(bot: MyBot): void {
     }
   });
 
-  // ── Manual address payment (Binance etc.) ───────────────────────────────────
+  // ── Manual address payment ──────────────────────────────────────────────────
   bot.callbackQuery(/^cardshop:coinsel:(\d+):(.+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     const productId = parseInt(ctx.match[1]!);
@@ -378,14 +395,7 @@ export function registerCardShopCallbacks(bot: MyBot): void {
       .select()
       .from(paymentSettingsTable)
       .where(eq(paymentSettingsTable.ownerId, ownerId));
-    const addr =
-      coin === "USDT"
-        ? settings?.trc20Address
-        : coin === "BTC"
-          ? settings?.btcAddress
-          : coin === "BNB"
-            ? settings?.bnbAddress
-            : settings?.ethAddress;
+    const addr = resolveAddress(settings, coin);
     if (!addr) {
       await ctx.editMessageText("Payment address not configured.\n\nOwner needs to set the wallet addresses.", {
         reply_markup: new InlineKeyboard().text("🛍️ Shop", "cardshop:main"),
@@ -457,7 +467,7 @@ export function registerCardShopCallbacks(bot: MyBot): void {
     });
   });
 
-  // ── Improved payment check for CryptoBot ────────────────────────────────────
+  // ── Payment check for CryptoBot ─────────────────────────────────────────────
   bot.callbackQuery(/^cardshop:cbcheck:(\d+):(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery({ text: "Checking…" });
     const orderId = parseInt(ctx.match[1]!);
@@ -471,7 +481,6 @@ export function registerCardShopCallbacks(bot: MyBot): void {
       }
 
       if (invoice.status === "paid") {
-        // Mark order as confirmed if not already
         const [order] = await db.select().from(ordersTable).where(eq(ordersTable.id, orderId));
         if (order && order.status !== "confirmed") {
           await db
@@ -540,6 +549,6 @@ export function registerCardShopCallbacks(bot: MyBot): void {
         firstName: ctx.from.first_name ?? null,
       }).catch(() => {});
     }
-    // Bank logs logic remains as before (truncated in original)
+    // Bank logs logic remains as before
   });
 }
