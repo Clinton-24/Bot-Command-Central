@@ -33,8 +33,23 @@ export function subscriptionPlansKeyboard(): InlineKeyboard {
 export async function getAccess(userId: number) {
   const [record] = await db.select().from(accessTable).where(eq(accessTable.userId, userId));
   if (record?.expiresAt && record.expiresAt < new Date()) {
-    await db.update(accessTable).set({ isApproved: false, isPending: false }).where(eq(accessTable.userId, userId));
-    return { ...record, isApproved: false, isPending: false };
+    // Package ended — keep the user row, drop paid tier so /plans can offer a new package
+    await db
+      .update(accessTable)
+      .set({
+        tier: "free",
+        isApproved: true,
+        isPending: false,
+        expiresAt: null,
+      })
+      .where(eq(accessTable.userId, userId));
+    return {
+      ...record,
+      tier: "free",
+      isApproved: true,
+      isPending: false,
+      expiresAt: null,
+    };
   }
   return record ?? null;
 }

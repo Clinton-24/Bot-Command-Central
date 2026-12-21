@@ -8,7 +8,7 @@
  * /getbackup name  — re-send a file
  */
 
-import { InputFile } from "grammy";
+import { InlineKeyboard, InputFile } from "grammy";
 import type { MyBot } from "../index";
 import { isOwner } from "../helpers";
 import { logger } from "../../lib/logger";
@@ -21,6 +21,8 @@ import {
   startBackupScheduler,
   getBackupStatus,
   getBackupDir,
+  selectiveDataPurge,
+  estimatePublicDbSizeBytes,
   type BackupMode,
 } from "../../lib/db-backup";
 
@@ -105,6 +107,18 @@ export function registerBackupHandlers(bot: MyBot): void {
     try {
       const info = await createBackup(`manual:${ctx.from.id}`, mode);
       await sendBackupResult(ctx as any, status.message_id, info);
+      await ctx.reply(
+        "Next steps (owner):\n" +
+          "• Save the backup file on your computer\n" +
+          "• If Neon is full, you can free space without logging users out",
+        {
+          reply_markup: new InlineKeyboard()
+            .text("🧹 Free space (keep users & plans)", "db:purge:ask")
+            .row()
+            .text("📊 DB size", "db:size")
+            .text("📋 List backups", "db:list"),
+        },
+      );
     } catch (err) {
       logger.error({ err }, "/backup failed");
       await ctx.api
@@ -217,6 +231,125 @@ export function registerBackupHandlers(bot: MyBot): void {
       });
     } catch (err) {
       await ctx.reply(`❌ ${err instanceof Error ? err.message : "File not found"}`);
+    }
+  });
+
+  bot.command("dbsize", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.reply("⛔ Owner-only command.");
+      return;
+    }
+    const bytes = await estimatePublicDbSizeBytes();
+    await ctx.reply(
+      bytes == null
+        ? "Could not estimate DB size."
+        : `📊 Public schema ~ ${formatBytes(bytes)}\n\nIf Neon is near the plan limit, run /backup full then Free space.`,
+    );
+  });
+
+  bot.command("purgeops", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.reply("⛔ Owner-only command.");
+      return;
+    }
+    await ctx.reply(
+      "🧹 FREE SPACE (safe wipe)\n━━━━━━━━━━━━━━━━━━\n\n" +
+        "Deletes operational data (sessions, logs, shop traffic, etc.)\n\n" +
+        "✅ KEPT: users, access/tiers, plans, subscriptions, payment wallets, invites\n\n" +
+        "⚠️ Run /backup full first and save the file.",
+      {
+        reply_markup: new InlineKeyboard()
+          .text("✅ Yes — free space now", "db:purge:confirm")
+          .row()
+          .text("❌ Cancel", "db:purge:cancel"),
+      },
+    );
+  });
+
+  bot.callbackQuery("db:size", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery({ text: "Owner only", show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    const bytes = await estimatePublicDbSizeBytes();
+    await ctx.reply(
+      bytes == null ? "Could not estimate DB size." : `📊 Public schema ~ ${formatBytes(bytes)}`,
+    );
+  });
+
+  bot.callbackQuery("db:list", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery({ text: "Owner only", show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    const list = await listBackups();
+    if (!list.length) {
+      await ctx.reply("No backups yet. Run /backup full.");
+      return;
+    }
+    let msg = "💾 Recent backups\n━━━━━━━━━━━━━━━━━━\n";
+    for (const b of list.slice(0, 8)) {
+      msg += `• ${b.filename} (${formatBytes(b.sizeBytes)})\n`;
+    }
+    await ctx.reply(msg);
+  });
+
+  bot.callbackQuery("db:purge:ask", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery({ text: "Owner only", show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      "🧹 FREE SPACE — confirm\n━━━━━━━━━━━━━━━━━━\n\n" +
+        "Removes ops data only.\n" +
+        "Keeps: registrations, tiers, plan expiry, payment settings.\n\n" +
+        "You should already have a backup downloaded.",
+      {
+        reply_markup: new InlineKeyboard()
+          .text("✅ Confirm free space", "db:purge:confirm")
+          .row()
+          .text("❌ Cancel", "db:purge:cancel"),
+      },
+    );
+  });
+
+  bot.callbackQuery("db:purge:cancel", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery({ text: "Owner only", show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery("Cancelled");
+    await ctx.editMessageText("❌ Purge cancelled.").catch(() => ctx.reply("❌ Purge cancelled."));
+  });
+
+  bot.callbackQuery("db:purge:confirm", async (ctx) => {
+    if (!ctx.from || !isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery({ text: "Owner only", show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery("Purging…");
+    const status = await ctx.reply("🧹 Freeing space (keeping users & plans)…");
+    try {
+      const result = await selectiveDataPurge();
+      const msg =
+        `✅ SPACE FREED\n━━━━━━━━━━━━━━━━━━\n\n` +
+        `Truncated: ${result.truncated.length} tables\n` +
+        `Kept: ${result.skipped.join(", ") || "—"}\n` +
+        (result.errors.length ? `\nWarnings:\n${result.errors.slice(0, 5).join("\n")}` : "") +
+        `\n\nCustomers stay approved; active plans unchanged.`;
+      await ctx.api.editMessageText(ctx.chat!.id, status.message_id, msg).catch(() => ctx.reply(msg));
+    } catch (err) {
+      logger.error({ err }, "selective purge failed");
+      await ctx.api
+        .editMessageText(
+          ctx.chat!.id,
+          status.message_id,
+          `❌ Purge failed\n${err instanceof Error ? err.message : String(err)}`,
+        )
+        .catch(() => {});
     }
   });
 }

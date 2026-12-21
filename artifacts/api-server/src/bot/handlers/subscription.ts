@@ -147,14 +147,42 @@ async function getPaymentAddresses(): Promise<{
   }
 }
 
-function subscriptionKeyboard(currentTier: string, asOwner: boolean): InlineKeyboard {
+function subscriptionKeyboard(
+  currentTier: string,
+  asOwner: boolean,
+  opts?: { expiresAt?: Date | null; packageActive?: boolean },
+): InlineKeyboard {
   if (asOwner) return new InlineKeyboard().text("🏠 Main Menu", "menu:main");
   const kb = new InlineKeyboard();
-  if (currentTier !== "premium") kb.text("💎 Upgrade to Premium — $20/mo", "sub:buy:premium").row();
-  if (currentTier !== "vip") kb.text("👑 Upgrade to VIP — $10/mo", "sub:buy:vip").row();
-  if (currentTier === "free") kb.text("🟢 Stay Free (Limited)", "sub:stay_free").row();
+  const active = !!opts?.packageActive;
+  const tier = (currentTier || "free").toLowerCase();
+
+  // While a paid package is active, hide buy buttons for that plan until it expires
+  if (active && (tier === "premium" || tier === "vip")) {
+    kb.text("✅ Plan active — buttons locked until expiry", "sub:locked").row();
+    // Allow switch only upward: free is N/A; premium may still see VIP; VIP locked fully
+    if (tier === "premium") {
+      kb.text("👑 Switch to VIP — $10/mo", "sub:buy:vip").row();
+    }
+  } else {
+    if (tier !== "premium") kb.text("💎 Upgrade to Premium — $20/mo", "sub:buy:premium").row();
+    if (tier !== "vip") kb.text("👑 Upgrade to VIP — $10/mo", "sub:buy:vip").row();
+    if (tier === "free") kb.text("🟢 Stay Free (Limited)", "sub:stay_free").row();
+  }
   kb.text("🏠 Main Menu", "menu:main");
   return kb;
+}
+
+function isPaidPackageActive(rec: {
+  tier?: string | null;
+  isApproved?: boolean | null;
+  expiresAt?: Date | null;
+} | null | undefined): boolean {
+  if (!rec?.isApproved) return false;
+  const t = (rec.tier ?? "free").toLowerCase();
+  if (t !== "premium" && t !== "vip") return false;
+  if (rec.expiresAt && rec.expiresAt < new Date()) return false;
+  return true;
 }
 
 export function registerSubscriptionHandlers(bot: MyBot): void {
@@ -186,6 +214,21 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
       return;
     }
     const targetTier = ctx.match![1] as "premium" | "vip";
+    const existing = await getAccess(ctx.from!.id).catch(() => null);
+    if (isPaidPackageActive(existing)) {
+      const cur = (existing?.tier ?? "").toLowerCase();
+      // Same tier still active → block; premium may upgrade to vip
+      if (cur === targetTier || (cur === "vip" && targetTier === "premium")) {
+        const until = existing?.expiresAt
+          ? existing.expiresAt.toLocaleString("en-KE", { timeZone: "Africa/Nairobi" })
+          : "end of package";
+        await ctx.reply(
+          `✅ You already have *${TIER_LABEL[cur] ?? cur}* active until ${until}.\n\nBuy buttons unlock when the package ends.`,
+          { parse_mode: "Markdown" },
+        );
+        return;
+      }
+    }
     const emoji = TIER_EMOJI[targetTier] ?? "";
     const label = TIER_LABEL[targetTier] ?? targetTier;
     const price = TIER_PRICES[targetTier]?.monthly ?? 10;
@@ -632,22 +675,31 @@ export async function showSubscriptionPanel(
     } else await ctx.reply(text, { reply_markup: kb });
     return;
   }
-  const emoji = TIER_EMOJI[currentTier] ?? "🟢";
-  const label = TIER_LABEL[currentTier] ?? currentTier;
-  const features = TIER_FEATURES[currentTier] ?? [];
-  const text = [
+
+  const userId = ctx.from?.id;
+  const rec = userId ? await getAccess(userId).catch(() => null) : null;
+  const tier = (rec?.tier ?? currentTier ?? "free").toLowerCase();
+  const active = isPaidPackageActive(rec);
+  const expires = rec?.expiresAt ? rec.expiresAt : null;
+
+  const emoji = TIER_EMOJI[tier] ?? "🟢";
+  const label = TIER_LABEL[tier] ?? tier;
+  const features = TIER_FEATURES[tier] ?? [];
+  const lines = [
     "💳 SUBSCRIPTION",
     "━━━━━━━━━━━━━━━━━━",
     "",
     `Current tier: ${emoji} ${label}`,
-    "",
-    "Your features:",
-    ...features,
-    "",
-    "💎 Premium — $20/mo · 25 AI/day",
-    "👑 VIP — $10/mo · 15 AI/day",
-  ].join("\n");
-  const kb = subscriptionKeyboard(currentTier, false);
+  ];
+  if (active && expires) {
+    lines.push(`Valid until: ${expires.toLocaleString("en-KE", { timeZone: "Africa/Nairobi" })}`);
+    lines.push("Buy buttons locked until this package ends.");
+  } else if (active) {
+    lines.push("Package active — buy buttons locked.");
+  }
+  lines.push("", "Your features:", ...features, "", "💎 Premium — $20/mo · 25 AI/day", "👑 VIP — $10/mo · 15 AI/day");
+  const text = lines.join("\n");
+  const kb = subscriptionKeyboard(tier, false, { expiresAt: expires, packageActive: active });
   if (ctx.callbackQuery) {
     await ctx.editMessageText(text, { reply_markup: kb }).catch(() => ctx.reply(text, { reply_markup: kb }));
   } else await ctx.reply(text, { reply_markup: kb });

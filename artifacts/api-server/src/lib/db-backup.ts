@@ -536,3 +536,86 @@ function msUntilNextNairobiTime(hour: number, minute = 0): number {
   if (targetNairobiAsUtc <= nowNairobiAsUtc) targetNairobiAsUtc += 24 * 60 * 60 * 1000;
   return targetNairobiAsUtc - nowNairobiAsUtc;
 }
+
+/** Tables we never wipe — identity, plans, payments config */
+export const PURGE_PROTECTED_TABLES = new Set([
+  "access",
+  "users",
+  "payment_settings",
+  "tier_subscriptions",
+  "invite_codes",
+  "bot_announcements",
+]);
+
+export interface PurgeResult {
+  truncated: string[];
+  skipped: string[];
+  errors: string[];
+}
+
+/**
+ * Wipe operational data to free Neon storage while keeping:
+ * - user registration / access / tiers / expiry
+ * - subscription history
+ * - payment wallet settings
+ * - invite codes
+ */
+export async function selectiveDataPurge(): Promise<PurgeResult> {
+  const tables = await listPublicTables();
+  const truncated: string[] = [];
+  const skipped: string[] = [];
+  const errors: string[] = [];
+
+  for (const table of tables) {
+    const key = table.toLowerCase();
+    if (PURGE_PROTECTED_TABLES.has(key)) {
+      skipped.push(table);
+      continue;
+    }
+    if (key.startsWith("pg_") || key.includes("schema")) {
+      skipped.push(table);
+      continue;
+    }
+    try {
+      await pool.query(`TRUNCATE TABLE ${qIdent(table)} RESTART IDENTITY CASCADE`);
+      truncated.push(table);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        await pool.query(`DELETE FROM ${qIdent(table)}`);
+        truncated.push(`${table} (delete)`);
+      } catch (err2) {
+        const msg2 = err2 instanceof Error ? err2.message : String(err2);
+        errors.push(`${table}: ${msg2 || msg}`);
+        logger.warn({ table, err: err2 }, "purge table failed");
+      }
+    }
+  }
+
+  return { truncated, skipped, errors };
+}
+
+/** Rough public schema size in bytes (Postgres). */
+export async function estimatePublicDbSizeBytes(): Promise<number | null> {
+  try {
+    const r = await pool.query<{ bytes: string }>(
+      `SELECT COALESCE(SUM(pg_total_relation_size(quote_ident(schemaname)||'.'||quote_ident(tablename))), 0)::text AS bytes
+       FROM pg_tables WHERE schemaname = 'public'`,
+    );
+    return Number(r.rows[0]?.bytes ?? 0);
+  } catch {
+    return null;
+  }
+}
+
+export function isStoragePressureError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("no space left") ||
+    msg.includes("disk full") ||
+    msg.includes("over quota") ||
+    msg.includes("quota exceeded") ||
+    (msg.includes("storage") && msg.includes("exceed")) ||
+    msg.includes("53300")
+  );
+}
