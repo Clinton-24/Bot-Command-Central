@@ -41,6 +41,18 @@ function fmtN(n: number): string {
   return n < 0 ? "?" : String(n);
 }
 
+async function ensurePaymentColumns(): Promise<void> {
+  await pool.query(`
+    ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS monero_address TEXT;
+    ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS sol_address TEXT;
+    ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS ltc_address TEXT;
+    ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS trc20_address TEXT;
+    ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS btc_address TEXT;
+    ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS eth_address TEXT;
+    ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS bnb_address TEXT;
+  `).catch(() => {});
+}
+
 async function buildAnalyticsText(): Promise<string> {
   const [
     users,
@@ -105,17 +117,6 @@ async function buildAnalyticsText(): Promise<string> {
     pendingN = Number(row?.pending ?? 0);
   } catch (err) {
     logger.warn({ err }, "stats access aggregate failed");
-    try {
-      const accessRows = await db.select().from(accessTable);
-      approved = accessRows.filter((r) => r.isApproved && r.tier !== "blocked").length;
-      freeN = accessRows.filter((r) => r.isApproved && r.tier === "free").length;
-      premiumN = accessRows.filter((r) => r.isApproved && r.tier === "premium").length;
-      vipN = accessRows.filter((r) => r.isApproved && r.tier === "vip").length;
-      blockedN = accessRows.filter((r) => r.tier === "blocked").length;
-      pendingN = accessRows.filter((r) => r.isPending && !r.isApproved).length;
-    } catch (err2) {
-      logger.warn({ err: err2 }, "stats access fallback failed");
-    }
   }
 
   let usersFinal = users;
@@ -300,10 +301,23 @@ export function registerOwnerHandlers(bot: MyBot): void {
     }
     const ownerId = ctx.from.id;
     try {
-      const [s] = await db
-        .select()
-        .from(paymentSettingsTable)
-        .where(eq(paymentSettingsTable.ownerId, ownerId));
+      await ensurePaymentColumns();
+      const r = await pool.query(
+        `SELECT monero_address, trc20_address, btc_address, eth_address, bnb_address, sol_address, ltc_address
+         FROM payment_settings WHERE owner_id = $1 LIMIT 1`,
+        [ownerId],
+      );
+      const s = r.rows[0] as
+        | {
+            monero_address?: string;
+            trc20_address?: string;
+            btc_address?: string;
+            eth_address?: string;
+            bnb_address?: string;
+            sol_address?: string;
+            ltc_address?: string;
+          }
+        | undefined;
 
       if (!s) {
         await ctx.reply(
@@ -315,19 +329,22 @@ export function registerOwnerHandlers(bot: MyBot): void {
 
       const text =
         `💰 *PAYMENT WALLETS*\n━━━━━━━━━━━━━━━━━━\n\n` +
-        `🟠 *MONERO (XMR)*\n\`${s.moneroAddress || "not set"}\`\n\n` +
-        `💵 *USDT (TRC20)*\n\`${s.trc20Address || "not set"}\`\n\n` +
-        `₿ *BTC*\n\`${s.btcAddress || "not set"}\`\n\n` +
-        `Ξ *ETH*\n\`${s.ethAddress || "not set"}\`\n\n` +
-        `🟡 *BNB*\n\`${s.bnbAddress || "not set"}\`\n\n` +
-        `🟣 *SOL*\n\`${s.solAddress || "not set"}\`\n\n` +
-        `🥈 *LTC*\n\`${s.ltcAddress || "not set"}\`\n\n` +
+        `🟠 *MONERO (XMR)*\n\`${s.monero_address || "not set"}\`\n\n` +
+        `💵 *USDT (TRC20)*\n\`${s.trc20_address || "not set"}\`\n\n` +
+        `₿ *BTC*\n\`${s.btc_address || "not set"}\`\n\n` +
+        `Ξ *ETH*\n\`${s.eth_address || "not set"}\`\n\n` +
+        `🟡 *BNB*\n\`${s.bnb_address || "not set"}\`\n\n` +
+        `🟣 *SOL*\n\`${s.sol_address || "not set"}\`\n\n` +
+        `🥈 *LTC*\n\`${s.ltc_address || "not set"}\`\n\n` +
         `Update with /setwallets`;
 
       await ctx.reply(text, { parse_mode: "Markdown" });
     } catch (err) {
       logger.error({ err }, "wallets command failed");
-      await ctx.reply("❌ Failed to load wallets.");
+      const msg = err instanceof Error ? err.message : String(err);
+      await ctx.reply(`❌ Failed to load wallets.\n\n\`${msg.slice(0, 200)}\``, {
+        parse_mode: "Markdown",
+      });
     }
   });
 
@@ -361,13 +378,13 @@ export function registerOwnerHandlers(bot: MyBot): void {
     const ownerId = ctx.from.id;
     const lines = raw.split(/\n+/).map((l) => l.trim()).filter(Boolean);
 
-    let monero: string | undefined;
-    let trc20: string | undefined;
-    let btc: string | undefined;
-    let eth: string | undefined;
-    let bnb: string | undefined;
-    let sol: string | undefined;
-    let ltc: string | undefined;
+    let monero: string | null = null;
+    let trc20: string | null = null;
+    let btc: string | null = null;
+    let eth: string | null = null;
+    let bnb: string | null = null;
+    let sol: string | null = null;
+    let ltc: string | null = null;
 
     for (const line of lines) {
       const m = line.match(/^(XMR|MONERO|USDT|TRC20|TRON|BTC|ETH|BNB|SOL|LTC)\s*[:\-]?\s*(.+)$/i);
@@ -393,37 +410,44 @@ export function registerOwnerHandlers(bot: MyBot): void {
     }
 
     try {
-      const [existing] = await db
-        .select()
-        .from(paymentSettingsTable)
-        .where(eq(paymentSettingsTable.ownerId, ownerId));
+      // Ensure table + columns exist
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS payment_settings (
+          id SERIAL PRIMARY KEY,
+          owner_id BIGINT NOT NULL UNIQUE,
+          bnb_address TEXT,
+          trc20_address TEXT,
+          btc_address TEXT,
+          eth_address TEXT,
+          monero_address TEXT,
+          sol_address TEXT,
+          ltc_address TEXT,
+          bnb_xpub TEXT,
+          address_index INTEGER NOT NULL DEFAULT 0,
+          updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+      `);
+      await ensurePaymentColumns();
 
-      if (existing) {
-        await db
-          .update(paymentSettingsTable)
-          .set({
-            moneroAddress: monero ?? existing.moneroAddress,
-            trc20Address: trc20 ?? existing.trc20Address,
-            btcAddress: btc ?? existing.btcAddress,
-            ethAddress: eth ?? existing.ethAddress,
-            bnbAddress: bnb ?? existing.bnbAddress,
-            solAddress: sol ?? existing.solAddress,
-            ltcAddress: ltc ?? existing.ltcAddress,
-            updatedAt: new Date(),
-          })
-          .where(eq(paymentSettingsTable.ownerId, ownerId));
-      } else {
-        await db.insert(paymentSettingsTable).values({
-          ownerId,
-          moneroAddress: monero ?? null,
-          trc20Address: trc20 ?? null,
-          btcAddress: btc ?? null,
-          ethAddress: eth ?? null,
-          bnbAddress: bnb ?? null,
-          solAddress: sol ?? null,
-          ltcAddress: ltc ?? null,
-        });
-      }
+      // Upsert with COALESCE so we only overwrite provided fields
+      await pool.query(
+        `
+        INSERT INTO payment_settings (
+          owner_id, monero_address, trc20_address, btc_address, eth_address,
+          bnb_address, sol_address, ltc_address, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+        ON CONFLICT (owner_id) DO UPDATE SET
+          monero_address = COALESCE(EXCLUDED.monero_address, payment_settings.monero_address),
+          trc20_address  = COALESCE(EXCLUDED.trc20_address,  payment_settings.trc20_address),
+          btc_address    = COALESCE(EXCLUDED.btc_address,    payment_settings.btc_address),
+          eth_address    = COALESCE(EXCLUDED.eth_address,    payment_settings.eth_address),
+          bnb_address    = COALESCE(EXCLUDED.bnb_address,    payment_settings.bnb_address),
+          sol_address    = COALESCE(EXCLUDED.sol_address,    payment_settings.sol_address),
+          ltc_address    = COALESCE(EXCLUDED.ltc_address,    payment_settings.ltc_address),
+          updated_at     = NOW()
+        `,
+        [ownerId, monero, trc20, btc, eth, bnb, sol, ltc],
+      );
 
       const summary =
         `✅ *Wallets updated*\n━━━━━━━━━━━━━━━━━━\n\n` +
@@ -439,7 +463,11 @@ export function registerOwnerHandlers(bot: MyBot): void {
       await ctx.reply(summary, { parse_mode: "Markdown" });
     } catch (err) {
       logger.error({ err }, "setwallets failed");
-      await ctx.reply("❌ Failed to save wallets. Check logs.");
+      const msg = err instanceof Error ? err.message : String(err);
+      await ctx.reply(
+        `❌ *Failed to save wallets*\n\n\`${msg.slice(0, 300)}\`\n\nIf it mentions a missing column, redeploy once and try again.`,
+        { parse_mode: "Markdown" },
+      );
     }
   });
 
