@@ -23,7 +23,7 @@ async function safeCount(label: string, fn: () => Promise<{ n: number }[]>): Pro
     return Number(rows?.[0]?.n ?? 0);
   } catch (err) {
     logger.warn({ err, label }, "stats count failed");
-    return -1; // signal unavailable
+    return -1;
   }
 }
 
@@ -72,7 +72,6 @@ async function buildAnalyticsText(): Promise<string> {
     safeCount("products_total", () => db.select({ n: count() }).from(productsTable)),
   ]);
 
-  // Access tiers — prefer SQL aggregates so a huge access table cannot blow up the process
   let approved = -1;
   let freeN = -1;
   let premiumN = -1;
@@ -119,7 +118,6 @@ async function buildAnalyticsText(): Promise<string> {
     }
   }
 
-  // Fallback user count via SQL if drizzle users table is broken
   let usersFinal = users;
   if (usersFinal < 0) usersFinal = await countSql(`SELECT COUNT(*)::int AS n FROM users`);
 
@@ -294,7 +292,7 @@ export function registerOwnerHandlers(bot: MyBot): void {
     );
   });
 
-  // ── Wallet management ───────────────────────────────────────────────────────
+  // ── Wallet management (Monero first) ────────────────────────────────────────
   bot.command("wallets", async (ctx) => {
     if (!ctx.from || !isOwner(ctx.from.id)) {
       await ctx.reply("⛔ Owner-only command.");
@@ -317,10 +315,13 @@ export function registerOwnerHandlers(bot: MyBot): void {
 
       const text =
         `💰 *PAYMENT WALLETS*\n━━━━━━━━━━━━━━━━━━\n\n` +
+        `🟠 *MONERO (XMR)*\n\`${s.moneroAddress || "not set"}\`\n\n` +
         `💵 *USDT (TRC20)*\n\`${s.trc20Address || "not set"}\`\n\n` +
         `₿ *BTC*\n\`${s.btcAddress || "not set"}\`\n\n` +
         `Ξ *ETH*\n\`${s.ethAddress || "not set"}\`\n\n` +
         `🟡 *BNB*\n\`${s.bnbAddress || "not set"}\`\n\n` +
+        `🟣 *SOL*\n\`${s.solAddress || "not set"}\`\n\n` +
+        `🥈 *LTC*\n\`${s.ltcAddress || "not set"}\`\n\n` +
         `Update with /setwallets`;
 
       await ctx.reply(text, { parse_mode: "Markdown" });
@@ -344,12 +345,14 @@ export function registerOwnerHandlers(bot: MyBot): void {
       await ctx.reply(
         `💰 *SET WALLETS*\n━━━━━━━━━━━━━━━━━━\n\n` +
           `Send all in one message like this:\n\n` +
+          `XMR: 43sq...\n` +
           `USDT: Txxxxxxxx\n` +
           `BTC: bc1qxxxxxxxx\n` +
           `ETH: 0xxxxxxxx\n` +
-          `BNB: 0xxxxxxxx\n\n` +
-          `You can send only the ones you want to update.\n` +
-          `Example:\n/setwallets\nUSDT: TXq9Z6vS5HiRwkxjThbQ9xk4Enm2jZaxjg\nBTC: bc1qg4ppr49pmfwm7lrp8m9n8zl9p47fy5a5ku6at3`,
+          `BNB: 0xxxxxxxx\n` +
+          `SOL: 4aZTy...\n` +
+          `LTC: ltc1q...\n\n` +
+          `You can send only the ones you want to update.`,
         { parse_mode: "Markdown" },
       );
       return;
@@ -358,27 +361,33 @@ export function registerOwnerHandlers(bot: MyBot): void {
     const ownerId = ctx.from.id;
     const lines = raw.split(/\n+/).map((l) => l.trim()).filter(Boolean);
 
+    let monero: string | undefined;
     let trc20: string | undefined;
     let btc: string | undefined;
     let eth: string | undefined;
     let bnb: string | undefined;
+    let sol: string | undefined;
+    let ltc: string | undefined;
 
     for (const line of lines) {
-      const m = line.match(/^(USDT|TRC20|TRON|BTC|ETH|BNB)\s*[:\-]?\s*(.+)$/i);
+      const m = line.match(/^(XMR|MONERO|USDT|TRC20|TRON|BTC|ETH|BNB|SOL|LTC)\s*[:\-]?\s*(.+)$/i);
       if (!m) continue;
       const key = m[1]!.toUpperCase();
       const addr = m[2]!.trim();
       if (!addr) continue;
 
-      if (key === "USDT" || key === "TRC20" || key === "TRON") trc20 = addr;
+      if (key === "XMR" || key === "MONERO") monero = addr;
+      else if (key === "USDT" || key === "TRC20" || key === "TRON") trc20 = addr;
       else if (key === "BTC") btc = addr;
       else if (key === "ETH") eth = addr;
       else if (key === "BNB") bnb = addr;
+      else if (key === "SOL") sol = addr;
+      else if (key === "LTC") ltc = addr;
     }
 
-    if (!trc20 && !btc && !eth && !bnb) {
+    if (!monero && !trc20 && !btc && !eth && !bnb && !sol && !ltc) {
       await ctx.reply(
-        "❌ No valid addresses found.\n\nUse format:\nUSDT: Txxx\nBTC: bc1qxxx\nETH: 0xxx\nBNB: 0xxx",
+        "❌ No valid addresses found.\n\nUse format:\nXMR: ...\nUSDT: Txxx\nBTC: bc1qxxx\nSOL: ...\nLTC: ...",
       );
       return;
     }
@@ -393,29 +402,38 @@ export function registerOwnerHandlers(bot: MyBot): void {
         await db
           .update(paymentSettingsTable)
           .set({
+            moneroAddress: monero ?? existing.moneroAddress,
             trc20Address: trc20 ?? existing.trc20Address,
             btcAddress: btc ?? existing.btcAddress,
             ethAddress: eth ?? existing.ethAddress,
             bnbAddress: bnb ?? existing.bnbAddress,
+            solAddress: sol ?? existing.solAddress,
+            ltcAddress: ltc ?? existing.ltcAddress,
             updatedAt: new Date(),
           })
           .where(eq(paymentSettingsTable.ownerId, ownerId));
       } else {
         await db.insert(paymentSettingsTable).values({
           ownerId,
+          moneroAddress: monero ?? null,
           trc20Address: trc20 ?? null,
           btcAddress: btc ?? null,
           ethAddress: eth ?? null,
           bnbAddress: bnb ?? null,
+          solAddress: sol ?? null,
+          ltcAddress: ltc ?? null,
         });
       }
 
       const summary =
         `✅ *Wallets updated*\n━━━━━━━━━━━━━━━━━━\n\n` +
-        (trc20 ? `💵 USDT (TRC20): \`${trc20}\`\n` : "") +
+        (monero ? `🟠 XMR: \`${monero}\`\n` : "") +
+        (trc20 ? `💵 USDT: \`${trc20}\`\n` : "") +
         (btc ? `₿ BTC: \`${btc}\`\n` : "") +
         (eth ? `Ξ ETH: \`${eth}\`\n` : "") +
         (bnb ? `🟡 BNB: \`${bnb}\`\n` : "") +
+        (sol ? `🟣 SOL: \`${sol}\`\n` : "") +
+        (ltc ? `🥈 LTC: \`${ltc}\`\n` : "") +
         `\nCheck anytime with /wallets`;
 
       await ctx.reply(summary, { parse_mode: "Markdown" });
