@@ -127,24 +127,72 @@ async function getPaymentAddresses(): Promise<{
   trc20?: string;
   btc?: string;
   eth?: string;
+  monero?: string;
+  sol?: string;
+  ltc?: string;
 } | null> {
   const ownerId = parseInt(process.env.BOT_OWNER_ID ?? "0");
-  if (!ownerId) return null;
-  try {
-    const [settings] = await db
-      .select()
-      .from(paymentSettingsTable)
-      .where(eq(paymentSettingsTable.ownerId, ownerId));
-    if (!settings) return null;
-    return {
-      bnb: settings.bnbAddress ?? undefined,
-      trc20: settings.trc20Address ?? undefined,
-      btc: settings.btcAddress ?? undefined,
-      eth: settings.ethAddress ?? undefined,
-    };
-  } catch {
-    return null;
+  // Prefer DB row; always merge env fallbacks so wallets still show if DB lagging
+  const out: {
+    bnb?: string;
+    trc20?: string;
+    btc?: string;
+    eth?: string;
+    monero?: string;
+    sol?: string;
+    ltc?: string;
+  } = {};
+  if (ownerId) {
+    try {
+      const [settings] = await db
+        .select()
+        .from(paymentSettingsTable)
+        .where(eq(paymentSettingsTable.ownerId, ownerId));
+      if (settings) {
+        out.bnb = settings.bnbAddress ?? undefined;
+        out.trc20 = settings.trc20Address ?? undefined;
+        out.btc = settings.btcAddress ?? undefined;
+        out.eth = settings.ethAddress ?? undefined;
+        out.monero = settings.moneroAddress ?? undefined;
+        out.sol = settings.solAddress ?? undefined;
+        out.ltc = settings.ltcAddress ?? undefined;
+      }
+    } catch {
+      /* fall through to env */
+    }
   }
+  out.bnb = out.bnb || process.env.PAYMENT_BNB_ADDRESS?.trim() || process.env.BNB_ADDRESS?.trim();
+  out.trc20 = out.trc20 || process.env.PAYMENT_TRC20_ADDRESS?.trim() || process.env.TRC20_ADDRESS?.trim();
+  out.btc = out.btc || process.env.PAYMENT_BTC_ADDRESS?.trim() || process.env.BTC_ADDRESS?.trim();
+  out.eth = out.eth || process.env.PAYMENT_ETH_ADDRESS?.trim() || process.env.ETH_ADDRESS?.trim();
+  out.monero =
+    out.monero ||
+    process.env.PAYMENT_XMR_ADDRESS?.trim() ||
+    process.env.MONERO_ADDRESS?.trim() ||
+    process.env.XMR_ADDRESS?.trim();
+  out.sol = out.sol || process.env.PAYMENT_SOL_ADDRESS?.trim() || process.env.SOL_ADDRESS?.trim();
+  out.ltc = out.ltc || process.env.PAYMENT_LTC_ADDRESS?.trim() || process.env.LTC_ADDRESS?.trim();
+  if (!out.bnb && !out.trc20 && !out.btc && !out.eth && !out.monero && !out.sol && !out.ltc) return null;
+  return out;
+}
+
+/** Build on-chain / manual wallet buttons (Monero first when set). */
+function appendManualPayButtons(kb: InlineKeyboard, tier: string, addrs: NonNullable<Awaited<ReturnType<typeof getPaymentAddresses>>>, compact = false): void {
+  // Monero first — owner priority
+  if (addrs.monero) {
+    kb.text(compact ? "💳 XMR (Monero)" : "💳 XMR Monero (manual)", `sub:manual:${tier}:XMR`).row();
+  }
+  if (addrs.trc20) {
+    kb.text(compact ? "💳 USDT-TRC20" : "💳 USDT-TRC20 (auto-check)", `sub:manual:${tier}:USDT-TRC20`).row();
+  }
+  if (addrs.bnb) {
+    kb.text(compact ? "💳 USDT-BEP20" : "💳 USDT-BEP20 (auto-check)", `sub:manual:${tier}:USDT-BEP20`).row();
+    kb.text(compact ? "💳 BNB" : "💳 BNB (auto-check)", `sub:manual:${tier}:BNB`).row();
+  }
+  if (addrs.btc) kb.text(compact ? "💳 BTC" : "💳 BTC (manual)", `sub:manual:${tier}:BTC`).row();
+  if (addrs.eth) kb.text(compact ? "💳 ETH" : "💳 ETH (manual)", `sub:manual:${tier}:ETH`).row();
+  if (addrs.sol) kb.text(compact ? "💳 SOL" : "💳 SOL (manual)", `sub:manual:${tier}:SOL`).row();
+  if (addrs.ltc) kb.text(compact ? "💳 LTC" : "💳 LTC (manual)", `sub:manual:${tier}:LTC`).row();
 }
 
 function subscriptionKeyboard(
@@ -317,14 +365,8 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
         kb.text(`⚡ ${asset} auto`, `sub:cb:${targetTier}:${asset}`).row();
       }
     }
-    if (addrs?.bnb) {
-      kb.text("💳 USDT-BEP20 (auto-check)", `sub:manual:${targetTier}:USDT-BEP20`).row();
-      kb.text("💳 BNB (auto-check)", `sub:manual:${targetTier}:BNB`).row();
-    }
-    if (addrs?.trc20) {
-      kb.text("💳 USDT-TRC20 (auto-check)", `sub:manual:${targetTier}:USDT-TRC20`).row();
-    }
-    if (!hasCryptoBot && !addrs?.bnb && !addrs?.trc20) {
+    if (addrs) appendManualPayButtons(kb, targetTier, addrs, false);
+    if (!hasCryptoBot && !addrs) {
       kb.text("⚠️ Owner must set wallets / CryptoBot", "sub:panel").row();
     }
     kb.text("🔙 Back", "sub:panel").text("🏠 Menu", "menu:main");
@@ -360,12 +402,9 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
         kb.text(`⚡ ${asset}`, `sub:cb:${targetTier}:${asset}`).row();
       }
     }
-    if (addrs?.bnb) {
-      kb.text("💳 USDT-BEP20", `sub:manual:${targetTier}:USDT-BEP20`).row();
-      kb.text("💳 BNB", `sub:manual:${targetTier}:BNB`).row();
-    }
-    if (addrs?.trc20) {
-      kb.text("💳 USDT-TRC20", `sub:manual:${targetTier}:USDT-TRC20`).row();
+    if (addrs) appendManualPayButtons(kb, targetTier, addrs, true);
+    if (!hasCryptoBot && !addrs) {
+      kb.text("⚠️ No wallets configured — owner: /setwallets", "sub:panel").row();
     }
     kb.text("🔙 Plans", "sub:panel");
     const text = `${emoji} *${label}* — choose payment\n$${price} / 30 days`;
@@ -457,14 +496,21 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
     const price = TIER_PRICES[tier]?.monthly ?? 10;
     const addrs = await getPaymentAddresses();
     let address = "";
-    if (coin === "USDT-BEP20" || coin === "BNB") address = addrs?.bnb ?? "";
-    else if (coin === "USDT-TRC20") address = addrs?.trc20 ?? "";
+    const c = coin.toUpperCase();
+    if (c === "USDT-BEP20" || c === "BNB") address = addrs?.bnb ?? "";
+    else if (c === "USDT-TRC20") address = addrs?.trc20 ?? "";
+    else if (c === "XMR" || c === "MONERO") address = addrs?.monero ?? "";
+    else if (c === "BTC") address = addrs?.btc ?? "";
+    else if (c === "ETH") address = addrs?.eth ?? "";
+    else if (c === "SOL") address = addrs?.sol ?? "";
+    else if (c === "LTC") address = addrs?.ltc ?? "";
     if (!address) {
-      await ctx.editMessageText("⚠️ Wallet not configured for this coin.", {
+      await ctx.editMessageText("⚠️ Wallet not configured for this coin.\nOwner: /setwallets XMR <addr>", {
         reply_markup: new InlineKeyboard().text("🔙", `sub:buy:${tier}`),
       });
       return;
     }
+    const autoCheck = ["USDT-BEP20", "BNB", "USDT-TRC20"].includes(coin.toUpperCase());
     const userId = ctx.from!.id;
     let row: { id: number };
     try {
@@ -490,13 +536,16 @@ export function registerSubscriptionHandlers(bot: MyBot): void {
       .where(eq(tierSubscriptionsTable.id, row.id));
 
     const text =
-      `💳 *On-chain payment (auto-check)*\n━━━━━━━━━━━━━━━━━━\n\n` +
+      (autoCheck
+        ? `💳 *On-chain payment (auto-check)*\n━━━━━━━━━━━━━━━━━━\n\n`
+        : `💳 *Manual payment*\n━━━━━━━━━━━━━━━━━━\n\n`) +
       `Tier: *${TIER_LABEL[tier]}*\n` +
-      `Send *${uniqueAmount} USD* worth of *${coin}* to:\n\`${address}\`\n\n` +
+      `Asset: *${coin}*\n` +
+      `Send *${uniqueAmount}* (USD-priced) in *${coin}* to:\n\`${address}\`\n\n` +
       `Ref: \`${ref}\`\n\n` +
-      `For USDT, send *${uniqueAmount} USDT*.\n` +
-      `Bot checks the chain every ~45s and activates automatically.\n` +
-      `You can also tap *I've paid — verify now*.`;
+      (autoCheck
+        ? `Bot checks the chain every ~45s.\nTap *I've paid — verify now* after sending.`
+        : `Monero / BTC / etc. need *owner confirm*.\nTap *I've paid* after sending — owner is notified.`);
 
     await ctx.editMessageText(text, {
       parse_mode: "Markdown",
