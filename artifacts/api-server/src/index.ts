@@ -5,6 +5,7 @@ import { webhookCallback } from "grammy";
 import { registerBatteryWebhook } from "./bot/handlers/battery";
 import { runMigrations } from "./lib/migrate";
 import { runAutoUpdateAnnounce } from "./lib/auto-updates";
+import { createXauAlertRouter } from "./bot/services/xau-alert/webhook";
 import { createCryptoBotRouter } from "./bot/handlers/cryptobot";
 import { getKillStatus } from "./bot/handlers/kill";
 import { isGmailOAuthAppConfigured, exchangeCodeAndSave, verifyOAuthState } from "./lib/gmail";
@@ -35,6 +36,7 @@ app.post("/bot", async (req: Request, res: Response, next: NextFunction) => {
 });
 
 app.use("/api", createCryptoBotRouter(bot));
+app.use(createXauAlertRouter(bot));
 
 app.get("/", (_req, res) => {
   const kill = getKillStatus();

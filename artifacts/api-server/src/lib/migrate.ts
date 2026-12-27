@@ -77,10 +77,23 @@ export async function runMigrations(): Promise<void> {
         trc20_address TEXT,
         btc_address TEXT,
         eth_address TEXT,
+        xmr_address TEXT,
+        ltc_address TEXT,
+        sol_address TEXT,
+        ton_address TEXT,
         bnb_xpub TEXT,
         address_index INTEGER NOT NULL DEFAULT 0,
         updated_at TIMESTAMP NOT NULL DEFAULT NOW()
       );
+    `);
+
+    await client.query(`
+      ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS xmr_address TEXT;
+      ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS ltc_address TEXT;
+      ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS sol_address TEXT;
+      ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS ton_address TEXT;
+      ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS btc_address TEXT;
+      ALTER TABLE payment_settings ADD COLUMN IF NOT EXISTS eth_address TEXT;
     `);
 
     await client.query(`
