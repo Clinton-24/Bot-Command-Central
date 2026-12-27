@@ -46,7 +46,7 @@ function makePool(connectionString: string, label: string): pg.Pool {
     connectionString,
     max: 10,
     idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 15_000,
+    connectionTimeoutMillis: 8_000,
   });
   pool.on("error", (err) => {
     console.error(`[db:${label}] idle client error`, err.message);

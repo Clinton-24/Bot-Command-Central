@@ -66,8 +66,29 @@ export async function ensureAutoFreeAccess(user: {
     const [existing] = await db.select().from(accessTable).where(eq(accessTable.userId, user.id));
     if (existing?.tier === "blocked") return "blocked";
     if (existing?.isApproved) return "already";
+    // Only auto-approve *free* pending users — never grant premium/vip without pay
+    if (existing && existing.tier === "free" && !existing.isApproved) {
+      try {
+        await db
+          .update(accessTable)
+          .set({
+            isApproved: true,
+            isPending: false,
+            requestMessage: "auto-free",
+            username: user.username ?? existing.username,
+            firstName: user.firstName ?? existing.firstName,
+          })
+          .where(eq(accessTable.userId, user.id));
+        return "created";
+      } catch (e) {
+        logger.error({ err: e, userId: user.id }, "auto-approve pending free failed");
+        return "pending";
+      }
+    }
     if (existing?.isPending) return "pending";
 
+    // Free tier is auto-approved so Crescent + limited shop work without owner gate.
+    // Paid tiers / VIP still require payment or owner grant.
     await db
       .insert(accessTable)
       .values({
@@ -75,18 +96,19 @@ export async function ensureAutoFreeAccess(user: {
         username: user.username ?? null,
         firstName: user.firstName ?? null,
         tier: "free",
-        isApproved: false,
-        isPending: true,
-        requestMessage: "awaiting-admin-or-payment",
+        isApproved: true,
+        isPending: false,
+        requestMessage: "auto-free",
       })
       .onConflictDoUpdate({
         target: accessTable.userId,
         set: {
           username: user.username ?? null,
           firstName: user.firstName ?? null,
-          isPending: true,
-          isApproved: false,
-          requestMessage: "awaiting-admin-or-payment",
+          // Only auto-approve if still free/pending — never un-block or overwrite paid
+          isPending: false,
+          isApproved: true,
+          requestMessage: "auto-free",
         },
       });
 

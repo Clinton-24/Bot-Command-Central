@@ -30,9 +30,13 @@ export async function mainMenuKeyboard(userId?: number): Promise<InlineKeyboard>
   const show = (key: string) => owner || protocols.includes(key);
 
   if (!owner && protocols.length === 0) {
-    kb.text("🛍️ Shop", "cardshop:main")
+    // Default free menu: Crescent + limited shop + cards + plans
+    kb.text("🤖 Crescent AI", "menu:hexagon")
+      .text("🛍️ Shop", "cardshop:main")
       .row()
+      .text("💳 Card Tools", "menu:cards")
       .text("💳 Plans", "sub:panel")
+      .row()
       .text("❓ Help", "menu:help");
     return kb;
   }

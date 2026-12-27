@@ -227,7 +227,12 @@ export function registerCardShopCallbacks(bot: MyBot): void {
 
   bot.callbackQuery(/^cardshop:cat:(.+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
-    await showProductList(ctx, ctx.match[1]);
+    try {
+      await showProductList(ctx, ctx.match[1]);
+    } catch (err) {
+      logger.error({ err }, "cardshop:cat failed");
+      await ctx.reply("❌ Shop error loading products. Try /start then Shop again.").catch(() => {});
+    }
   });
 
   bot.callbackQuery(/^cardshop:product:(\d+)$/, async (ctx) => {

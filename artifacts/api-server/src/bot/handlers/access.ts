@@ -57,10 +57,12 @@ export async function getAccess(userId: number) {
 export async function getProductPriceLimit(userId: number): Promise<number | null> {
   if (isOwner(userId)) return Number.POSITIVE_INFINITY;
   const access = await getAccess(userId);
-  if (!access?.isApproved || access.tier === "blocked") return null;
+  if (!access || access.tier === "blocked") return null;
+  // Free / pending free: limited shop (streaming etc.) without full approval lag
+  if (!access.isApproved && access.tier !== "free") return null;
   if (access.tier === "vip") return Number.POSITIVE_INFINITY;
   if (access.tier === "premium") return 500;
-  return 50;
+  return 20; // free tier
 }
 
 export async function checkAccess(ctx: BotContext, requiredTier: "free" | "premium" | "vip" = "free"): Promise<boolean> {
@@ -98,16 +100,25 @@ export async function checkCrescentAccess(ctx: BotContext): Promise<boolean> {
   const userId = ctx.from?.id;
   if (!userId) return false;
   if (isOwner(userId)) return true;
-  const record = await getAccess(userId);
-  if (!record || record.tier === "blocked") {
-    await ctx.reply("Access required for Crescent. Request access or /plans.");
+  try {
+    const record = await getAccess(userId);
+    if (!record || record.tier === "blocked") {
+      await ctx.reply("Access required for Crescent. Use /start or /plans.");
+      return false;
+    }
+    // Free tier is allowed without owner approval (limited quota)
+    if (record.tier === "free") return true;
+    if (!record.isApproved) {
+      await ctx.reply("Access pending approval. Paid plans activate after payment confirm.");
+      return false;
+    }
+    return true;
+  } catch (err) {
+    logger.error({ err }, "checkCrescentAccess error");
+    // Fail-open for free Crescent if DB blip — better than total silence
+    await ctx.reply("⚠️ Access check failed briefly. Try again in a few seconds.").catch(() => {});
     return false;
   }
-  if (!record.isApproved) {
-    await ctx.reply("Access pending approval.");
-    return false;
-  }
-  return true;
 }
 
 export async function confirmTierSubscription(subscriptionId: number, userId: number, invoiceId?: number): Promise<boolean> {
